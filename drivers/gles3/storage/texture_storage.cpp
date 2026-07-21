@@ -39,6 +39,114 @@
 #include "drivers/gles3/storage/material_storage.h"
 #include "drivers/gles3/storage/utilities.h"
 
+#ifdef HORIZON_ENABLED
+// Nouveau lacks ASTC (and some other) texture formats, so those images are
+// CPU-decompressed at load time - astcenc takes ~1s per texture on Tegra,
+// producing multi-second scene-load stalls. Cache the decompressed result on
+// the SD card (zstd-compressed), keyed by a hash of the compressed data, so
+// each texture only pays the decode cost once per SD card.
+
+#include "core/io/compression.h"
+#include "core/io/dir_access.h"
+#include "core/io/file_access.h"
+#include "core/os/os.h"
+#include "core/os/thread.h"
+#include "core/templates/hashfuncs.h"
+
+static const uint32_t HORIZON_TEXCACHE_MAGIC = 0x43584447; // "GDXC"
+static const uint32_t HORIZON_TEXCACHE_VERSION = 1;
+static const int64_t HORIZON_TEXCACHE_MAX_UNCOMPRESSED = 128 * 1024 * 1024;
+
+static String _horizon_texcache_dir() {
+	return OS::get_singleton()->get_cache_path().path_join("texture_cache");
+}
+
+static uint64_t _horizon_texcache_key(const Ref<Image> &p_image, bool p_ra_to_rg) {
+	Vector<uint8_t> data = p_image->get_data();
+	uint64_t lo = hash_djb2_buffer(data.ptr(), data.size(), 5381);
+	uint64_t hi = hash_djb2_buffer(data.ptr(), data.size(), 0x9747b28c);
+	uint64_t key = (hi << 32) | lo;
+	key = hash_murmur3_one_64(key, (uint32_t)p_image->get_format());
+	key = hash_murmur3_one_64(key, (uint32_t)p_image->get_width());
+	key = hash_murmur3_one_64(key, (uint32_t)p_image->get_height());
+	key = hash_murmur3_one_64(key, p_ra_to_rg ? 7 : 3);
+	return key;
+}
+
+static Ref<Image> _horizon_texcache_load(uint64_t p_key) {
+	String path = _horizon_texcache_dir().path_join(String::num_uint64(p_key, 16) + ".tex");
+	Ref<FileAccess> f = FileAccess::open(path, FileAccess::READ);
+	if (f.is_null()) {
+		return Ref<Image>();
+	}
+	if (f->get_32() != HORIZON_TEXCACHE_MAGIC || f->get_32() != HORIZON_TEXCACHE_VERSION) {
+		return Ref<Image>();
+	}
+	int32_t width = f->get_32();
+	int32_t height = f->get_32();
+	bool mipmaps = f->get_8();
+	Image::Format format = (Image::Format)f->get_32();
+	int64_t uncompressed_size = f->get_64();
+	int64_t compressed_size = f->get_64();
+	if (uncompressed_size <= 0 || uncompressed_size > HORIZON_TEXCACHE_MAX_UNCOMPRESSED || compressed_size <= 0) {
+		return Ref<Image>();
+	}
+	Vector<uint8_t> compressed;
+	compressed.resize(compressed_size);
+	if (f->get_buffer(compressed.ptrw(), compressed_size) != compressed_size) {
+		return Ref<Image>();
+	}
+	Vector<uint8_t> data;
+	data.resize(uncompressed_size);
+	int64_t out = Compression::decompress(data.ptrw(), uncompressed_size, compressed.ptr(), compressed_size, Compression::MODE_ZSTD);
+	if (out != uncompressed_size) {
+		return Ref<Image>();
+	}
+	return Image::create_from_data(width, height, mipmaps, format, data);
+}
+
+static void _horizon_texcache_store(uint64_t p_key, const Ref<Image> &p_image) {
+	Vector<uint8_t> data = p_image->get_data();
+	if (data.size() <= 0 || data.size() > HORIZON_TEXCACHE_MAX_UNCOMPRESSED) {
+		return;
+	}
+	String dir = _horizon_texcache_dir();
+	Ref<DirAccess> da = DirAccess::create(DirAccess::ACCESS_FILESYSTEM);
+	if (da.is_valid()) {
+		da->make_dir_recursive(dir);
+	}
+	Vector<uint8_t> compressed;
+	compressed.resize(Compression::get_max_compressed_buffer_size(data.size(), Compression::MODE_ZSTD));
+	int64_t compressed_size = Compression::compress(compressed.ptrw(), data.ptr(), data.size(), Compression::MODE_ZSTD);
+	if (compressed_size <= 0) {
+		return;
+	}
+	String path = dir.path_join(String::num_uint64(p_key, 16) + ".tex");
+	// Loader threads may race on the same texture; write to a unique
+	// temporary and rename into place.
+	String tmp_path = path + "." + itos(Thread::get_caller_id()) + ".tmp";
+	{
+		Ref<FileAccess> f = FileAccess::open(tmp_path, FileAccess::WRITE);
+		if (f.is_null()) {
+			return;
+		}
+		f->store_32(HORIZON_TEXCACHE_MAGIC);
+		f->store_32(HORIZON_TEXCACHE_VERSION);
+		f->store_32(p_image->get_width());
+		f->store_32(p_image->get_height());
+		f->store_8(p_image->has_mipmaps() ? 1 : 0);
+		f->store_32((uint32_t)p_image->get_format());
+		f->store_64(data.size());
+		f->store_64(compressed_size);
+		f->store_buffer(compressed.ptr(), compressed_size);
+	}
+	Ref<DirAccess> mv = DirAccess::open(dir);
+	if (mv.is_valid()) {
+		mv->rename(tmp_path, path);
+	}
+}
+#endif // HORIZON_ENABLED
+
 using namespace GLES3;
 
 TextureStorage *TextureStorage::singleton = nullptr;
@@ -968,6 +1076,23 @@ Ref<Image> TextureStorage::_get_gl_image_and_format(const Ref<Image> &p_image, I
 
 	if (need_decompress || p_force_decompress) {
 		if (image.is_valid()) {
+#ifdef HORIZON_ENABLED
+			uint64_t texcache_key = _horizon_texcache_key(image, decompress_ra_to_rg);
+			Ref<Image> texcache_image = _horizon_texcache_load(texcache_key);
+			if (texcache_image.is_valid()) {
+				image = texcache_image;
+			} else {
+				image = image->duplicate();
+				image->decompress();
+				ERR_FAIL_COND_V(image->is_compressed(), image);
+
+				if (decompress_ra_to_rg) {
+					image->convert_ra_rgba8_to_rg();
+					image->convert(Image::FORMAT_RG8);
+				}
+				_horizon_texcache_store(texcache_key, image);
+			}
+#else
 			image = image->duplicate();
 			image->decompress();
 			ERR_FAIL_COND_V(image->is_compressed(), image);
@@ -976,6 +1101,7 @@ Ref<Image> TextureStorage::_get_gl_image_and_format(const Ref<Image> &p_image, I
 				image->convert_ra_rgba8_to_rg();
 				image->convert(Image::FORMAT_RG8);
 			}
+#endif // HORIZON_ENABLED
 
 			Error err = _get_gl_uncompressed_format(image, image->get_format(), r_real_format, r_gl_format, r_gl_internal_format, r_gl_type);
 			ERR_FAIL_COND_V_MSG(err != OK, Ref<Image>(), vformat("The image format %d is not supported by the Compatibility renderer.", image->get_format()));
@@ -1073,7 +1199,7 @@ void TextureStorage::texture_external_initialize(RID p_texture, int p_width, int
 	glGenTextures(1, &texture.tex_id);
 	glBindTexture(texture.target, texture.tex_id);
 
-#ifdef ANDROID_ENABLED
+#if defined(ANDROID_ENABLED) || defined(HORIZON_ENABLED)
 	if (texture.target == _GL_TEXTURE_EXTERNAL_OES) {
 		if (p_external_buffer) {
 			GLES3::Config::get_singleton()->eglEGLImageTargetTexture2DOES(_GL_TEXTURE_EXTERNAL_OES, reinterpret_cast<void *>(p_external_buffer));
@@ -1312,7 +1438,7 @@ void TextureStorage::texture_external_update(RID p_texture, int p_width, int p_h
 	tex->alloc_width = tex->width = p_width;
 	tex->alloc_height = tex->height = p_height;
 
-#ifdef ANDROID_ENABLED
+#if defined(ANDROID_ENABLED) || defined(HORIZON_ENABLED)
 	if (tex->target == _GL_TEXTURE_EXTERNAL_OES && p_external_buffer) {
 		glBindTexture(_GL_TEXTURE_EXTERNAL_OES, tex->tex_id);
 		GLES3::Config::get_singleton()->eglEGLImageTargetTexture2DOES(_GL_TEXTURE_EXTERNAL_OES, reinterpret_cast<void *>(p_external_buffer));

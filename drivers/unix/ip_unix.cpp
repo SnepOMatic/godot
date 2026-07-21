@@ -42,7 +42,9 @@
 #ifdef __FreeBSD__
 #include <sys/types.h>
 #endif
+#ifndef HORIZON_ENABLED
 #include <ifaddrs.h>
+#endif
 #endif
 
 #include <arpa/inet.h>
@@ -116,6 +118,11 @@ void IPUnix::_resolve_hostname(List<IPAddress> &r_addresses, const String &p_hos
 }
 
 void IPUnix::get_local_interfaces(HashMap<String, Interface_Info> *r_interfaces) const {
+#ifdef HORIZON_ENABLED
+	// libnx has no getifaddrs; interface enumeration could use nifm later.
+	// DNS resolution and sockets work without it.
+	return;
+#else
 	struct ifaddrs *ifAddrStruct = nullptr;
 	struct ifaddrs *ifa = nullptr;
 	int family;
@@ -150,6 +157,7 @@ void IPUnix::get_local_interfaces(HashMap<String, Interface_Info> *r_interfaces)
 	if (ifAddrStruct != nullptr) {
 		freeifaddrs(ifAddrStruct);
 	}
+#endif // HORIZON_ENABLED
 }
 
 void IPUnix::make_default() {

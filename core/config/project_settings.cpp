@@ -713,6 +713,13 @@ Error ProjectSettings::_setup(const String &p_path, const String &p_main_pack, b
 		// Attempt with PCK bundled into executable.
 		bool found = _load_resource_pack(exec_path, false, 0, true);
 
+#ifdef HORIZON_ENABLED
+		if (!found) {
+			// Switch: fused loader/game builds ship the project in romfs.
+			found = _load_resource_pack("romfs:/game.pck", false, 0, true);
+		}
+#endif
+
 		// Attempt with exec_name.pck.
 		// (This is the usual case when distributing a Godot game.)
 		String exec_dir = exec_path.get_base_dir();

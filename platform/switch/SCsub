@@ -1,0 +1,33 @@
+#!/usr/bin/env python
+Import("env")
+
+import os
+
+files = [
+    "godot_switch.cpp",
+    "os_switch.cpp",
+    "audio_driver_switch.cpp",
+    "display_server_switch.cpp",
+    "gl_manager_switch.cpp",
+    "joypad_switch.cpp",
+    "switch_mbedtls_entropy.c",
+]
+
+prog = env.add_program("#bin/godot", files)
+
+dkp = os.environ["DEVKITPRO"]
+version_str = "4.7.0"
+
+env.Command(
+    "nacp_default.nacp",
+    None,
+    dkp + "/tools/bin/nacptool --create Godot 'Stary & Cpasjuste' " + version_str + " $TARGET",
+)
+
+env.Command(
+    "#bin/switch_${target}.nro",
+    prog,
+    dkp
+    + "/tools/bin/elf2nro $SOURCE $TARGET --icon=platform/switch/icon.jpg --nacp=platform/switch/nacp_default.nacp --romfsdir=platform/switch/romfs",
+)
+env.Depends(target="#bin/switch_${target}.nro", dependency="nacp_default.nacp")

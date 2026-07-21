@@ -1,76 +1,47 @@
-# Godot Engine
+# Godot 4 for Switch
 
-<p align="center">
-  <a href="https://godotengine.org">
-    <img src="misc/logo/logo_outlined.svg" width="400" alt="Godot Engine logo">
-  </a>
-</p>
+It's a port of the Godot open source game engine to the Switch, via homebrew libraries provided by devkitPro/switchbrew.
+See the original README-original.md for info about Godot.
 
-## 2D and 3D cross-platform game engine
+This version primarily was to see if Android builds could run with little/no modification.
 
-**[Godot Engine](https://godotengine.org) is a feature-packed, cross-platform
-game engine to create 2D and 3D games from a unified interface.** It provides a
-comprehensive set of [common tools](https://godotengine.org/features), so that
-users can focus on making games without having to reinvent the wheel. Games can
-be exported with one click to a number of platforms, including the major desktop
-platforms (Linux, macOS, Windows), mobile platforms (Android, iOS), as well as
-Web-based platforms and [consoles](https://godotengine.org/consoles).
+This borrows off [Stary2001](https://github.com/Stary2001/godot)'s port.
 
-## Free, open source and community-driven
+## Issues
 
-Godot is completely free and open source under the very permissive [MIT license](https://godotengine.org/license).
-No strings attached, no royalties, nothing. The users' games are theirs, down
-to the last line of engine code. Godot's development is fully independent and
-community-driven, empowering users to help shape their engine to match their
-expectations. It is supported by the [Godot Foundation](https://godot.foundation/)
-not-for-profit.
+I have dev'd/tested this against 1 (one) commercially released game.
+Everything "works" as far as you'd expect.
+However, 3D heavy games will chug. (The game was ~30-40 FPS in a simple scene, ~7 FPS in a busy scene)
+Overclocking helps, but not ideal.
+The next goal is to learn/implement Deko3D to have closer access to the GPU. (It's Vulkan-like afaik).
 
-Before being open sourced in [February 2014](https://github.com/godotengine/godot/commit/0b806ee0fc9097fa7bda7ac0109191c9c5e0a1ac),
-Godot had been developed by [Juan Linietsky](https://github.com/reduz) and
-[Ariel Manzur](https://github.com/punto-) for several years as an in-house
-engine, used to publish several work-for-hire titles.
+## Releases
+I have no releases yet.
 
-![Screenshot of a 3D scene in the Godot Engine editor](https://raw.githubusercontent.com/godotengine/godot-design/master/screenshots/editor_tps_demo_1920x1080.jpg)
+See [Stary's GitHub releases page](https://github.com/Stary2001/godot/releases) for pre-built editors for Windows, macOS and Linux.
 
-## Getting the engine
+## How do I export my game?
+The editor builds above add a `Switch` exporter to the list - it will generate a .nro and a .pck file that can be transferred to your Switch.
+If additional debugging is required, sending the nro via nxlink (make sure to send it to the right place with the -p argument) will allow the output of the console to be viewed on PC.
 
-### Binary downloads
+## How to build?
+You shouldn't need to build the engine if you use a release as the templates should be included - these instructions are for development!
 
-Official binaries for the Godot editor and the export templates can be found
-[on the Godot website](https://godotengine.org/download).
+[See the official docs](https://docs.godotengine.org/en/latest/development/compiling/)
+for compilation instructions for every officially supported platform.
 
-### Compiling from source
+### For Switch:
 
-[See the official docs](https://docs.godotengine.org/en/latest/engine_details/development/compiling)
-for compilation instructions for every supported platform.
+Read [BUILD_SWITCH.md](https://github.com/SnepOMatic/godot/BUILD_SWITCH.md)
 
-## Community and contributing
+## How can I get help?
+For this version: Make an issue on this repo.
 
-Godot is not only an engine but an ever-growing community of users and engine
-developers. The main community channels are listed [on the homepage](https://godotengine.org/community).
+Or join the [Discord](https://discordapp.com/invite/yUC3rUk) for better supported Godot builds!
 
-The best way to get in touch with the core engine developers is to join the
-[Godot Contributors Chat](https://chat.godotengine.org).
-
-To get started contributing to the project, see the [contributing guide](CONTRIBUTING.md).
-This document also includes guidelines for reporting bugs.
-
-## Documentation and demos
-
-The official documentation is hosted on [Read the Docs](https://docs.godotengine.org).
-It is maintained by the Godot community in its own [GitHub repository](https://github.com/godotengine/godot-docs).
-
-The [class reference](https://docs.godotengine.org/en/latest/classes/)
-is also accessible from the Godot editor.
-
-We also maintain official demos in their own [GitHub repository](https://github.com/godotengine/godot-demo-projects)
-as well as a list of [awesome Godot community resources](https://github.com/godotengine/awesome-godot).
-
-There are also a number of other
-[learning resources](https://docs.godotengine.org/en/latest/community/tutorials.html)
-provided by the community, such as text and video tutorials, demos, etc.
-Consult the [community channels](https://godotengine.org/community)
-for more information.
-
-[![Code Triagers Badge](https://www.codetriage.com/godotengine/godot/badges/users.svg)](https://www.codetriage.com/godotengine/godot)
-[![Translate on Weblate](https://hosted.weblate.org/widgets/godot-engine/-/godot/svg-badge.svg)](https://hosted.weblate.org/engage/godot-engine/?utm_source=widget)
+# Credits
+* Stary2001 for the heavy lifting!
+* Thanks to devkitPro / switchbrew for producing devkitA64/libnx.
+* Extra special thanks to fincs from devkitPro - This port would have never been possible without their port of the open source nouveau graphics driver.
+* cpasjuste for help with development.
+* fhidalgosola/utnad for their port / help with development.

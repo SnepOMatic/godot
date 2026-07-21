@@ -71,7 +71,9 @@
 #include <uvm/uvm_extern.h>
 #endif
 
+#ifndef HORIZON_ENABLED
 #include <dlfcn.h>
+#endif
 #include <poll.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -151,12 +153,17 @@ static void handle_interrupt(int sig) {
 }
 
 void OS_Unix::initialize_debugging() {
+#ifdef HORIZON_ENABLED
+	// No sigaction on Horizon.
+	return;
+#else
 	if (EngineDebugger::is_active()) {
 		struct sigaction action;
 		memset(&action, 0, sizeof(action));
 		action.sa_handler = handle_interrupt;
 		sigaction(SIGINT, &action, &old_action);
 	}
+#endif // HORIZON_ENABLED
 }
 
 int OS_Unix::unix_initialize_audio(int p_audio_driver) {
@@ -582,17 +589,19 @@ Dictionary OS_Unix::get_memory_info() const {
 	}
 #endif
 
+#ifndef HORIZON_ENABLED
 	rlimit stackinfo = {};
 	getrlimit(RLIMIT_STACK, &stackinfo);
 
 	if (stackinfo.rlim_cur != 0) {
 		meminfo["stack"] = (int64_t)stackinfo.rlim_cur;
 	}
+#endif
 
 	return meminfo;
 }
 
-#if !defined(__GLIBC__) && !defined(WEB_ENABLED)
+#if !defined(__GLIBC__) && !defined(WEB_ENABLED) && !defined(HORIZON_ENABLED)
 void OS_Unix::_load_iconv() {
 #if defined(MACOS_ENABLED) || defined(IOS_ENABLED)
 	String iconv_lib_aliases[] = { "/usr/lib/libiconv.2.dylib" };
@@ -641,6 +650,10 @@ void OS_Unix::_load_iconv() {
 #endif
 
 String OS_Unix::multibyte_to_string(const String &p_encoding, const PackedByteArray &p_array) const {
+#ifdef HORIZON_ENABLED
+	// No iconv on Horizon.
+	ERR_FAIL_V_MSG(String(), "Encoding conversion is not supported on this platform.");
+#else
 	ERR_FAIL_COND_V_MSG(!_iconv_ok, String(), "Conversion failed: Unable to load libiconv");
 
 	LocalVector<char> chars;
@@ -673,9 +686,14 @@ String OS_Unix::multibyte_to_string(const String &p_encoding, const PackedByteAr
 	gd_iconv_close(ctx);
 
 	return String::utf8((const char *)chars.ptr(), chars.size());
+#endif // HORIZON_ENABLED
 }
 
 PackedByteArray OS_Unix::string_to_multibyte(const String &p_encoding, const String &p_string) const {
+#ifdef HORIZON_ENABLED
+	// No iconv on Horizon.
+	ERR_FAIL_V_MSG(PackedByteArray(), "Encoding conversion is not supported on this platform.");
+#else
 	ERR_FAIL_COND_V_MSG(!_iconv_ok, PackedByteArray(), "Conversion failed: Unable to load libiconv");
 
 	CharString charstr = p_string.utf8();
@@ -710,9 +728,14 @@ PackedByteArray OS_Unix::string_to_multibyte(const String &p_encoding, const Str
 	gd_iconv_close(ctx);
 
 	return ret;
+#endif // HORIZON_ENABLED
 }
 
 Dictionary OS_Unix::execute_with_pipe(const String &p_path, const List<String> &p_arguments, bool p_blocking) {
+#ifdef HORIZON_ENABLED
+	// Not available on Horizon homebrew.
+	return Dictionary();
+#else
 #define CLEAN_PIPES \
 	if (pipe_in[0] >= 0) { \
 		::close(pipe_in[0]); \
@@ -820,6 +843,7 @@ Dictionary OS_Unix::execute_with_pipe(const String &p_path, const List<String> &
 #undef CLEAN_PIPES
 	return ret;
 #endif
+#endif // HORIZON_ENABLED
 }
 
 int OS_Unix::_wait_for_pid_completion(const pid_t p_pid, int *r_status, int p_options, pid_t *r_pid) {
@@ -843,6 +867,10 @@ int OS_Unix::_wait_for_pid_completion(const pid_t p_pid, int *r_status, int p_op
 }
 
 bool OS_Unix::_check_pid_is_running(const pid_t p_pid, int *r_status) const {
+#ifdef HORIZON_ENABLED
+	// Not available on Horizon homebrew.
+	return false;
+#else
 	const ProcessInfo *pi = process_map->getptr(p_pid);
 
 	if (pi && !pi->is_running) {
@@ -876,9 +904,14 @@ bool OS_Unix::_check_pid_is_running(const pid_t p_pid, int *r_status) const {
 	}
 
 	return false;
+#endif // HORIZON_ENABLED
 }
 
 Error OS_Unix::execute(const String &p_path, const List<String> &p_arguments, String *r_pipe, int *r_exitcode, bool read_stderr, Mutex *p_pipe_mutex, bool p_open_console) {
+#ifdef HORIZON_ENABLED
+	// Not available on Horizon homebrew.
+	return ERR_UNAVAILABLE;
+#else
 #ifdef __EMSCRIPTEN__
 	// Don't compile this code at all to avoid undefined references.
 	// Actual virtual call goes to OS_Web.
@@ -950,9 +983,14 @@ Error OS_Unix::execute(const String &p_path, const List<String> &p_arguments, St
 	}
 	return result ? FAILED : OK;
 #endif
+#endif // HORIZON_ENABLED
 }
 
 Error OS_Unix::create_process(const String &p_path, const List<String> &p_arguments, ProcessID *r_child_id, bool p_open_console) {
+#ifdef HORIZON_ENABLED
+	// Not available on Horizon homebrew.
+	return ERR_UNAVAILABLE;
+#else
 #ifdef __EMSCRIPTEN__
 	// Don't compile this code at all to avoid undefined references.
 	// Actual virtual call goes to OS_Web.
@@ -995,9 +1033,14 @@ Error OS_Unix::create_process(const String &p_path, const List<String> &p_argume
 	}
 	return OK;
 #endif
+#endif // HORIZON_ENABLED
 }
 
 Error OS_Unix::kill(const ProcessID &p_pid) {
+#ifdef HORIZON_ENABLED
+	// Not available on Horizon homebrew.
+	return ERR_UNAVAILABLE;
+#else
 	int ret = ::kill(p_pid, SIGKILL);
 	if (!ret) {
 		//avoid zombie process
@@ -1005,6 +1048,7 @@ Error OS_Unix::kill(const ProcessID &p_pid) {
 		_wait_for_pid_completion(p_pid, &st, 0);
 	}
 	return ret ? ERR_INVALID_PARAMETER : OK;
+#endif // HORIZON_ENABLED
 }
 
 int OS_Unix::get_process_id() const {
@@ -1042,6 +1086,10 @@ String OS_Unix::get_locale() const {
 }
 
 Error OS_Unix::open_dynamic_library(const String &p_path, void *&p_library_handle, GDExtensionData *p_data) {
+#ifdef HORIZON_ENABLED
+	// No dynamic linking on Horizon homebrew.
+	return ERR_UNAVAILABLE;
+#else
 	String path = p_path;
 
 	if (FileAccess::exists(path) && path.is_relative_path()) {
@@ -1070,16 +1118,26 @@ Error OS_Unix::open_dynamic_library(const String &p_path, void *&p_library_handl
 	}
 
 	return OK;
+#endif // HORIZON_ENABLED
 }
 
 Error OS_Unix::close_dynamic_library(void *p_library_handle) {
+#ifdef HORIZON_ENABLED
+	// No dynamic linking on Horizon homebrew.
+	return ERR_UNAVAILABLE;
+#else
 	if (dlclose(p_library_handle)) {
 		return FAILED;
 	}
 	return OK;
+#endif // HORIZON_ENABLED
 }
 
 Error OS_Unix::get_dynamic_library_symbol_handle(void *p_library_handle, const String &p_name, void *&p_symbol_handle, bool p_optional) {
+#ifdef HORIZON_ENABLED
+	// No dynamic linking on Horizon homebrew.
+	return ERR_UNAVAILABLE;
+#else
 	const char *error;
 	dlerror(); // Clear existing errors
 
@@ -1092,6 +1150,7 @@ Error OS_Unix::get_dynamic_library_symbol_handle(void *p_library_handle, const S
 		return ERR_CANT_RESOLVE;
 	}
 	return OK;
+#endif // HORIZON_ENABLED
 }
 
 Error OS_Unix::set_cwd(const String &p_cwd) {
@@ -1285,7 +1344,7 @@ void UnixTerminalLogger::log_error(const char *p_function, const char *p_file, i
 UnixTerminalLogger::~UnixTerminalLogger() {}
 
 OS_Unix::OS_Unix() {
-#if !defined(__GLIBC__) && !defined(WEB_ENABLED)
+#if !defined(__GLIBC__) && !defined(WEB_ENABLED) && !defined(HORIZON_ENABLED)
 	_load_iconv();
 #endif
 

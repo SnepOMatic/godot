@@ -28,6 +28,14 @@
 
 #include "manifold/common.h"
 
+// -- GODOT start --
+// newlib (Horizon/Switch, other embedded targets) defines _S and friends as
+// character-class macros in ctype.h, which collides with locals below.
+#ifdef _S
+#undef _S
+#endif
+// -- GODOT end --
+
 namespace {
 using manifold::mat3;
 using manifold::vec3;

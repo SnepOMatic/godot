@@ -67,6 +67,10 @@ Error FileAccessUnixPipe::open_existing(int p_rfd, int p_wfd, bool p_blocking) {
 }
 
 Error FileAccessUnixPipe::open_internal(const String &p_path, int p_mode_flags) {
+#ifdef HORIZON_ENABLED
+	// No mkfifo on Horizon.
+	return ERR_UNAVAILABLE;
+#else
 	_close();
 
 	path_src = p_path;
@@ -106,6 +110,7 @@ Error FileAccessUnixPipe::open_internal(const String &p_path, int p_mode_flags) 
 
 	last_error = OK;
 	return OK;
+#endif // HORIZON_ENABLED
 }
 
 void FileAccessUnixPipe::_close() {

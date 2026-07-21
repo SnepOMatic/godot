@@ -49,7 +49,9 @@
 #include <cstdio>
 #include <cstdlib>
 
-#ifdef WEB_ENABLED
+#if defined(WEB_ENABLED) || defined(HORIZON_ENABLED)
+// libnx (and emscripten) declare the byte-order functions in arpa/inet.h
+// rather than netinet/in.h.
 #include <arpa/inet.h>
 #endif
 
@@ -237,11 +239,16 @@ _FORCE_INLINE_ Error NetSocketUnix::_change_multicast_group(IPAddress p_ip, Stri
 		memcpy(&greq.imr_interface, if_ip.get_ipv4(), 4);
 		ret = setsockopt(_sock, level, sock_opt, (const char *)&greq, sizeof(greq));
 	} else {
+#ifdef HORIZON_ENABLED
+		// libnx headers have no struct ipv6_mreq (no IPv6 multicast).
+		return ERR_UNAVAILABLE;
+#else
 		struct ipv6_mreq greq;
 		int sock_opt = p_add ? IPV6_ADD_MEMBERSHIP : IPV6_DROP_MEMBERSHIP;
 		memcpy(&greq.ipv6mr_multiaddr, p_ip.get_ipv6(), 16);
 		greq.ipv6mr_interface = if_v6id;
 		ret = setsockopt(_sock, level, sock_opt, (const char *)&greq, sizeof(greq));
+#endif
 	}
 	ERR_FAIL_COND_V(ret != 0, FAILED);
 

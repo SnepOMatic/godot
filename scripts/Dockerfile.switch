@@ -1,0 +1,14 @@
+# Build environment for the Godot Switch port.
+# Bakes scons and the switch-mesa portlibs (EGL / GLES / glapi / drm_nouveau)
+# into the devkitA64 image so containers start ready to build.
+FROM devkitpro/devkita64:latest
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends scons \
+    && rm -rf /var/lib/apt/lists/*
+
+# GL stack for the Compatibility renderer (platform/switch/detect.py links
+# EGL, GLESv2, glapi, drm_nouveau). Harmless for the 3.6 build too.
+RUN dkp-pacman -Sy --noconfirm switch-mesa switch-libdrm_nouveau
+
+WORKDIR /godot
