@@ -132,7 +132,14 @@ def configure(env):
             env.Append(CCFLAGS=["-fsanitize=leak"])
             env.Append(LINKFLAGS=["-fsanitize=leak"])
 
-    if env["use_lto"]:
+    # LTO (3.6 unified `use_lto` into the global `lto` enum option)
+    if env["lto"] == "auto":  # Full LTO for production builds.
+        env["lto"] = "full"
+
+    if env["lto"] != "none":
+        if env["lto"] == "thin":
+            print("ThinLTO is only compatible with LLVM, use `lto=full` instead.")
+            sys.exit(255)
         env.Append(CCFLAGS=["-flto"])
         if env.GetOption("num_jobs") > 1:
             env.Append(LINKFLAGS=["-flto=" + str(env.GetOption("num_jobs"))])

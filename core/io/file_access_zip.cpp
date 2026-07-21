@@ -150,7 +150,7 @@ bool ZipArchive::try_open_pack(const String &p_path, bool p_replace_files, uint6
 	// load with offset feature only supported for PCK files
 	ERR_FAIL_COND_V_MSG(p_offset != 0, false, "Invalid PCK data. Note that loading files with a non-zero offset isn't supported with ZIP archives.");
 
-	if (p_path.get_extension().nocasecmp_to("zip") != 0 && p_path.get_extension().nocasecmp_to("pcz") != 0) {
+	if (p_path.get_extension().nocasecmp_to("zip") != 0 && p_path.get_extension().nocasecmp_to("pcz") != 0 && p_path.get_extension().nocasecmp_to("apk") != 0) {
 		return false;
 	}
 
@@ -180,6 +180,18 @@ bool ZipArchive::try_open_pack(const String &p_path, bool p_replace_files, uint6
 	packages.push_back(pkg);
 	int pkg_num = packages.size() - 1;
 
+	// Godot Android exports (.apk) keep the project files under assets/.
+	// Mount that directory as the archive root and ignore the rest of the
+	// APK (classes.dex, lib/, META-INF/, ...), so an exported APK can be
+	// loaded directly with --main-pack.
+	String strip_prefix;
+	if (p_path.get_extension().nocasecmp_to("apk") == 0) {
+		if (unzLocateFile(zfile, "assets/project.binary", 1) == UNZ_OK || unzLocateFile(zfile, "assets/project.godot", 1) == UNZ_OK) {
+			strip_prefix = "assets/";
+		}
+		unzGoToFirstFile(zfile);
+	}
+
 	for (uint64_t i = 0; i < gi.number_entry; i++) {
 		char filename_inzip[256];
 
@@ -191,7 +203,23 @@ bool ZipArchive::try_open_pack(const String &p_path, bool p_replace_files, uint6
 		f.package = pkg_num;
 		unzGetFilePos(zfile, &f.file_pos);
 
-		String fname = String("res://") + String::utf8(filename_inzip);
+		String source_name = String::utf8(filename_inzip);
+		if (strip_prefix != "") {
+			if (!source_name.begins_with(strip_prefix)) {
+				if ((i + 1) < gi.number_entry) {
+					unzGoToNextFile(zfile);
+				}
+				continue;
+			}
+			source_name = source_name.substr(strip_prefix.length(), source_name.length() - strip_prefix.length());
+			if (source_name == "") {
+				if ((i + 1) < gi.number_entry) {
+					unzGoToNextFile(zfile);
+				}
+				continue;
+			}
+		}
+		String fname = String("res://") + source_name;
 		files[fname] = f;
 
 		uint8_t md5[16] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
@@ -278,7 +306,7 @@ void FileAccessZip::seek_end(int64_t p_position) {
 
 uint64_t FileAccessZip::get_position() const {
 	ERR_FAIL_COND_V(!zfile, 0);
-	return unztell(zfile);
+	return unztell64(zfile);
 }
 
 uint64_t FileAccessZip::get_len() const {

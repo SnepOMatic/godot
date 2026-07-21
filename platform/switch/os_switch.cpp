@@ -213,7 +213,7 @@ bool OS_Switch::_check_internal_feature_support(const String &p_feature) {
 void OS_Switch::alert(const String &p_alert, const String &p_title) {
 	printf("got alert %ls", p_alert.c_str());
 }
-String OS_Switch::get_stdin_string(bool p_block) {
+String OS_Switch::get_stdin_string() {
 	return "";
 }
 Point2 OS_Switch::get_mouse_position() const {
@@ -485,7 +485,7 @@ int OS_Switch::get_virtual_keyboard_height() const {
 	return 300;
 }
 
-void OS_Switch::show_virtual_keyboard(const String &p_existing_text, const Rect2 &p_screen_rect, int p_max_input_length) {
+void OS_Switch::show_virtual_keyboard(const String &p_existing_text, const Rect2 &p_screen_rect, VirtualKeyboardType p_type, int p_max_input_length, int p_cursor_start, int p_cursor_end) {
 	if (!g_swkbd_open) {
 		g_swkbd_open = true;
 

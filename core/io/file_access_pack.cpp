@@ -224,6 +224,22 @@ bool PackedSourcePCK::try_open_pack(const String &p_path, bool p_replace_files, 
 
 	int file_count = f->get_32();
 
+	// [Switch fork] Detect 32- vs 64-bit directory-entry offset/size. This fork
+	// writes 64-bit entries but keeps pack format version 1, while stock upstream
+	// Godot 3.x writes 32-bit entries (also version 1) - so the version can't tell
+	// them apart. Probe the first entry: in a 64-bit sub-4GB pack the offset's high
+	// dword is 0; in a 32-bit pack that dword is the first file's (non-zero) size.
+	bool entries_64bit = true;
+	if (file_count > 0) {
+		uint64_t probe_pos = f->get_position();
+		uint32_t probe_sl = f->get_32();
+		f->seek(f->get_position() + probe_sl);
+		f->get_32(); // offset low dword
+		uint32_t probe_hi = f->get_32(); // 64-bit: offset high (0); 32-bit: size (>0)
+		entries_64bit = (probe_hi == 0);
+		f->seek(probe_pos);
+	}
+
 	for (int i = 0; i < file_count; i++) {
 		uint32_t sl = f->get_32();
 		CharString cs;
@@ -234,8 +250,8 @@ bool PackedSourcePCK::try_open_pack(const String &p_path, bool p_replace_files, 
 		String path;
 		path.parse_utf8(cs.ptr());
 
-		uint64_t ofs = f->get_64();
-		uint64_t size = f->get_64();
+		uint64_t ofs = entries_64bit ? f->get_64() : (uint64_t)f->get_32();
+		uint64_t size = entries_64bit ? f->get_64() : (uint64_t)f->get_32();
 		uint8_t md5[16];
 		f->get_buffer(md5, 16);
 		PackedData::get_singleton()->add_path(p_path, path, ofs + p_offset, size, md5, this, p_replace_files);

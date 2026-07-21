@@ -3,6 +3,10 @@
 It's a port of the Godot open source game engine to the Switch, via homebrew libraries provided by devkitPro/switchbrew.
 See the original README-original.md for info about Godot.
 
+This version primarily was to see if Android builds could run with little/no modification.
+
+This is heavily based off [Stary2001](https://github.com/Stary2001/godot)'s port.
+
 ## Releases
 See [the GitHub releases page](https://github.com/Stary2001/godot/releases) for pre-built editors for Windows, macOS and Linux.
 
@@ -28,10 +32,23 @@ run `./scripts/create-switch-release.sh` in the root of the repo.
 Or to build an export template for the editor,
 run `./scripts/create-switch-template.sh` in the root of the repo.
 
+## Game launcher
+Build the "Godot Loader" NRO with `./scripts/create-switch-launcher.sh` (after building the engine).
+Copy it to `/switch/` on your SD card and drop games into `/godot/` as:
+* `.pck` — exported from the editor (Export PCK/ZIP)
+* `.zip` — the zip flavor of the same export
+* `.apk` — a Godot 3.x Android export (the project inside `assets/` is loaded directly)
+
+The loader shows an icon grid of everything it finds and boots the selection.
+Games can also still be launched directly from hbmenu via the `.pck` file association.
+
 ## How can I get help?
-Either make an issue on this repo, or join the [Discord](https://discordapp.com/invite/yUC3rUk)!
+For this version: Make an issue on this repo.
+
+Or join the [Discord](https://discordapp.com/invite/yUC3rUk) for better supported Godot builds!
 
 # Credits
+* Stary2001 for the heavy lifting!
 * Thanks to devkitPro / switchbrew for producing devkitA64/libnx.
 * Extra special thanks to fincs from devkitPro - This port would have never been possible without their port of the open source nouveau graphics driver.
 * cpasjuste for help with development.

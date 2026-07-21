@@ -275,13 +275,25 @@ public:
 		return OK;
 	}
 
-	virtual bool can_export(const Ref<EditorExportPreset> &p_preset, String &r_error, bool &r_missing_templates) const {
+	virtual bool has_valid_export_configuration(const Ref<EditorExportPreset> &p_preset, String &r_error, bool &r_missing_templates) const {
 		String err;
 		r_missing_templates =
 				find_export_template(TEMPLATE_RELEASE) == String() ||
 				find_export_template(TEMPLATE_APPLET_SPLASH) == String();
 
 		bool valid = !r_missing_templates;
+
+		if (!err.empty()) {
+			r_error = err;
+		}
+
+		return valid;
+	}
+
+	virtual bool has_valid_project_configuration(const Ref<EditorExportPreset> &p_preset, String &r_error) const {
+		String err;
+		bool valid = true;
+
 		String etc_error = test_etc2();
 		if (etc_error != String()) {
 			err += etc_error;
