@@ -35,7 +35,7 @@ if [[ "${1:-}" == "shell" ]]; then
     exec docker run --rm -it -v "$REPO_DIR:/godot" "$IMAGE" bash
 fi
 
-JOBS="$(nproc 2>/dev/null || echo 4)"
+JOBS="${JOBS:-$(nproc 2>/dev/null || echo 4)}"
 echo "==> scons platform=switch -j$JOBS $*"
 docker run --rm -it -v "$REPO_DIR:/godot" "$IMAGE" \
     scons platform=switch -j"$JOBS" "$@"

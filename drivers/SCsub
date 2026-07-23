@@ -59,6 +59,10 @@ if env["metal"]:
         print_error("Target platform '{}' does not support the Metal rendering driver".format(env["platform"]))
         Exit(255)
     SConscript("metal/SCsub")
+if env.get("deko3d"):
+    # deko3d is Switch-only. The flag is declared in platform/switch/detect.py,
+    # so env.get() is None (falsy) on every other platform.
+    SConscript("deko3d/SCsub")
 
 # Input drivers
 if env["sdl"] and env["platform"] in ["linuxbsd", "macos", "windows", "ios", "visionos"]:

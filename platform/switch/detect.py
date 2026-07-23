@@ -1,6 +1,8 @@
 import os
 import sys
 
+from SCons.Variables import BoolVariable
+
 from methods import print_error
 from platform_methods import validate_arch
 
@@ -18,7 +20,12 @@ def can_build():
 
 
 def get_opts():
-    return []
+    return [
+        # Experimental, off by default. Builds the scaffold deko3d
+        # RenderingDeviceDriver (drivers/deko3d/) and links libdeko3d. Does not
+        # render yet; the default renderer remains the GL Compatibility backend.
+        BoolVariable("deko3d", "Build the (experimental, WIP) deko3d rendering driver", False),
+    ]
 
 
 def get_flags():
@@ -75,6 +82,18 @@ def configure(env):
     # Give every thread at least a 2 MB stack (see switch_mbedtls_entropy.c).
     env.Append(LINKFLAGS=["-Wl,--wrap=pthread_create"])
     env.Append(LIBS=["EGL", "GLESv2", "glapi", "drm_nouveau", "nx"])
+
+    # Experimental deko3d RenderingDeviceDriver scaffold (drivers/deko3d/).
+    # Off by default; enable with `deko3d=yes`. The default renderer stays GL.
+    if env["deko3d"]:
+        # RD_ENABLED pulls in the RenderingDevice layer and RendererCompositorRD,
+        # which the deko3d driver plugs into (same as VULKAN_ENABLED/METAL_ENABLED
+        # do on other platforms).
+        env.Append(CPPDEFINES=["DEKO3D_ENABLED", "RD_ENABLED"])
+        # Debug templates link the validation-heavy libdeko3dd; release links libdeko3d.
+        # Prepend (not append): deko3d depends on libnx symbols (e.g. the error
+        # applet), so with a single-pass linker it must appear BEFORE -lnx.
+        env.Prepend(LIBS=["deko3dd" if env["target"] == "template_debug" else "deko3d"])
 
     # LTO
     if env["lto"] == "auto":

@@ -1,0 +1,19 @@
+#!/usr/bin/env python
+from misc.utility.scons_hints import *
+
+Import("env")
+
+# deko3d driver (Nintendo Switch / Horizon only).
+#
+# This is a scaffold: the RenderingDeviceDriver is present and links, but does
+# not render yet. It is only compiled when the `deko3d` build flag is set, which
+# also defines DEKO3D_ENABLED and links libdeko3d (see platform/switch/detect.py).
+#
+# The deko3d headers (deko3d.h / deko3d.hpp) ship with libnx under
+# $DEVKITPRO/libnx/include, which detect.py already places on the include path.
+
+env_deko3d = env.Clone()
+
+driver_obj = []
+env_deko3d.add_source_files(driver_obj, "*.cpp")
+env.drivers_sources += driver_obj

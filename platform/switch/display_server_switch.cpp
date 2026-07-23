@@ -18,12 +18,25 @@
 #include "drivers/gles3/rasterizer_gles3.h"
 #endif
 
+#ifdef RD_ENABLED
+#include "servers/rendering/renderer_rd/renderer_compositor_rd.h"
+#endif
+
+#ifdef DEKO3D_ENABLED
+#include "drivers/deko3d/rendering_context_driver_deko3d.h"
+#endif
+
 static ObjectID window_attached_instance_id;
 
 Vector<String> DisplayServerSwitch::get_rendering_drivers_func() {
 	Vector<String> drivers;
 #ifdef GLES3_ENABLED
 	drivers.push_back("opengl3");
+#endif
+#ifdef DEKO3D_ENABLED
+	// Advertised so the selection path exists. The driver is a scaffold and does
+	// not render yet; the constructor falls back to opengl3 for now.
+	drivers.push_back("deko3d");
 #endif
 	return drivers;
 }
@@ -80,9 +93,19 @@ void DisplayServerSwitch::window_set_vsync_mode(DisplayServerEnums::VSyncMode p_
 		gl_manager->set_use_vsync(p_vsync_mode != DisplayServerEnums::VSYNC_DISABLED);
 	}
 #endif
+#ifdef RD_ENABLED
+	if (rendering_context) {
+		rendering_context->window_set_vsync_mode(p_window, p_vsync_mode);
+	}
+#endif
 }
 
 DisplayServerEnums::VSyncMode DisplayServerSwitch::window_get_vsync_mode(DisplayServerEnums::WindowID p_window) const {
+#ifdef RD_ENABLED
+	if (rendering_context) {
+		return rendering_context->window_get_vsync_mode(p_window);
+	}
+#endif
 	return DisplayServerEnums::VSYNC_ENABLED;
 }
 
@@ -222,10 +245,60 @@ DisplayServerSwitch::DisplayServerSwitch(const String &p_rendering_driver, Displ
 
 	String rendering_driver = p_rendering_driver;
 
+#ifdef DEKO3D_ENABLED
+	// deko3d RenderingDevice bring-up. This path is still incomplete (no shader
+	// pipeline yet), so RenderingDevice::initialize() gets through the
+	// device/queue/command/swapchain layer and then fails when the RD renderer
+	// tries to create its built-in shaders. That's expected until the uam shader
+	// path lands. Left behind the 'deko3d' selection so the default GL build is
+	// untouched.
+	if (rendering_driver == "deko3d") {
+		rendering_context = memnew(RenderingContextDriverDeko3d);
+		if (rendering_context->initialize() != OK) {
+			ERR_PRINT("Switch: failed to initialize the deko3d rendering context.");
+			memdelete(rendering_context);
+			rendering_context = nullptr;
+			return; // r_error stays ERR_UNAVAILABLE.
+		}
+
+		RenderingContextDriverDeko3d::WindowPlatformData wpd;
+		wpd.nwindow = nwindowGetDefault();
+		if (rendering_context->window_create(DisplayServerEnums::MAIN_WINDOW_ID, &wpd) != OK) {
+			ERR_PRINT("Switch: failed to create the deko3d main-window surface.");
+			memdelete(rendering_context);
+			rendering_context = nullptr;
+			return;
+		}
+
+		rendering_context->window_set_size(DisplayServerEnums::MAIN_WINDOW_ID, window_size.width, window_size.height);
+		rendering_context->window_set_vsync_mode(DisplayServerEnums::MAIN_WINDOW_ID, p_vsync_mode);
+
+		rendering_device = memnew(RenderingDevice);
+		if (rendering_device->initialize(rendering_context, DisplayServerEnums::MAIN_WINDOW_ID) != OK) {
+			memdelete(rendering_device);
+			rendering_device = nullptr;
+			memdelete(rendering_context);
+			rendering_context = nullptr;
+			ERR_PRINT("Switch: RenderingDevice initialization failed on the deko3d driver.");
+			return;
+		}
+		rendering_device->screen_create(DisplayServerEnums::MAIN_WINDOW_ID);
+
+		RendererCompositorRD::make_current();
+
+		hidInitializeTouchScreen();
+		joypad = memnew(JoypadSwitch);
+		Input::get_singleton()->set_event_dispatch_function(_dispatch_input_events);
+
+		r_error = OK;
+		return;
+	}
+#endif
+
 #ifdef GLES3_ENABLED
-	// The Compatibility renderer is the only one this platform has; projects
-	// configured for Forward+/Mobile (Vulkan) fall back, like Android does on
-	// devices without Vulkan.
+	// The Compatibility renderer is the only shipping renderer on this platform;
+	// projects configured for Forward+/Mobile (Vulkan) fall back, like Android
+	// does on devices without Vulkan.
 	if (rendering_driver != "opengl3") {
 		WARN_PRINT(vformat("Switch does not support the '%s' rendering driver, switching to OpenGL 3 (gl_compatibility).", rendering_driver));
 		rendering_driver = "opengl3";
@@ -270,6 +343,18 @@ DisplayServerSwitch::~DisplayServerSwitch() {
 	if (gl_manager) {
 		memdelete(gl_manager);
 		gl_manager = nullptr;
+	}
+#endif
+#ifdef RD_ENABLED
+	if (rendering_device) {
+		rendering_device->screen_free(DisplayServerEnums::MAIN_WINDOW_ID);
+		memdelete(rendering_device);
+		rendering_device = nullptr;
+	}
+	if (rendering_context) {
+		rendering_context->window_destroy(DisplayServerEnums::MAIN_WINDOW_ID);
+		memdelete(rendering_context);
+		rendering_context = nullptr;
 	}
 #endif
 	if (native_menu) {

@@ -11,6 +11,14 @@
 #include "joypad_switch.h"
 #include "switch_wrapper.h"
 
+#ifdef RD_ENABLED
+#include "servers/rendering/rendering_device.h"
+#endif
+
+#ifdef DEKO3D_ENABLED
+#include "drivers/deko3d/rendering_context_driver_deko3d.h"
+#endif
+
 class NativeMenu;
 
 class DisplayServerSwitch : public DisplayServer {
@@ -20,6 +28,10 @@ class DisplayServerSwitch : public DisplayServer {
 
 #ifdef GLES3_ENABLED
 	GLManagerSwitch *gl_manager = nullptr;
+#endif
+#ifdef RD_ENABLED
+	RenderingContextDriver *rendering_context = nullptr;
+	RenderingDevice *rendering_device = nullptr;
 #endif
 	JoypadSwitch *joypad = nullptr;
 	NativeMenu *native_menu = nullptr;
