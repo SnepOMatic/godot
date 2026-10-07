@@ -12,6 +12,7 @@ class OS_Switch : public OS_Unix {
 	MainLoop *main_loop = nullptr;
 	String executable_path;
 	String reported_os_name = "Switch";
+	String dksh_cache_path;
 	AudioDriverSwitch driver_switch;
 
 protected:
@@ -24,6 +25,11 @@ protected:
 public:
 	virtual String get_name() const override;
 	void set_reported_os_name(const String &p_name);
+
+	// Path to the baked DKSH shader cache (from --switch-dksh=), or empty if the
+	// game has none (GL path). Consumed by the deko3d shader loader.
+	void set_dksh_cache_path(const String &p_path) { dksh_cache_path = p_path; }
+	String get_dksh_cache_path() const { return dksh_cache_path; }
 
 	bool perf_logging = false;
 	virtual String get_distribution_name() const override;

@@ -193,6 +193,10 @@
 #include "editor/shader/shader_baker/shader_baker_export_plugin_platform_metal.h"
 #endif
 
+#ifdef DEKO3D_SHADER_BAKER
+#include "editor/shader/shader_baker/shader_baker_export_plugin_platform_deko3d.h"
+#endif
+
 #ifndef PHYSICS_2D_DISABLED
 #include "servers/physics_2d/physics_server_2d.h"
 #endif // PHYSICS_2D_DISABLED
@@ -9516,6 +9520,12 @@ EditorNode::EditorNode() {
 	Ref<ShaderBakerExportPluginPlatformMetal> shader_baker_export_plugin_platform_metal;
 	shader_baker_export_plugin_platform_metal.instantiate();
 	shader_baker_export_plugin->add_platform(shader_baker_export_plugin_platform_metal);
+#endif
+
+#ifdef DEKO3D_SHADER_BAKER
+	Ref<ShaderBakerExportPluginPlatformDeko3d> shader_baker_export_plugin_platform_deko3d;
+	shader_baker_export_plugin_platform_deko3d.instantiate();
+	shader_baker_export_plugin->add_platform(shader_baker_export_plugin_platform_deko3d);
 #endif
 
 	EditorExport::get_singleton()->add_export_plugin(shader_baker_export_plugin);

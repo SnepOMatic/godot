@@ -161,8 +161,19 @@ int main(int argc, char *argv[]) {
 	int arg_count = 0;
 	for (int i = 1; i < argc; i++) {
 		const char *prefix = "--switch-os-name=";
+		const char *dksh_prefix = "--switch-dksh=";
 		if (strncmp(argv[i], prefix, strlen(prefix)) == 0) {
 			os.set_reported_os_name(String::utf8(argv[i] + strlen(prefix)));
+		} else if (strncmp(argv[i], dksh_prefix, strlen(dksh_prefix)) == 0) {
+			// Path to the baked DKSH shader cache for this game (set by the
+			// engine-picker when a .god / <pck>.dksh is present). The deko3d
+			// shader system loads modules from here instead of compiling.
+			String dksh_path = String::utf8(argv[i] + strlen(dksh_prefix));
+			os.set_dksh_cache_path(dksh_path);
+			// Exposed to ProjectSettings (core) via the environment so it can be
+			// overlaid as a resource pack right after the main pack loads, without
+			// core depending on the Switch OS type.
+			os.set_environment("GODOT_DEKO3D_SHADER_CACHE", dksh_path);
 		} else if (strcmp(argv[i], "--switch-perf") == 0) {
 			os.perf_logging = true;
 		} else if (strcmp(argv[i], "--switch-clocks=boost") == 0) {

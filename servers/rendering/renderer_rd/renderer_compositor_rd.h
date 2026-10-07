@@ -148,7 +148,16 @@ public:
 	_ALWAYS_INLINE_ virtual double get_total_time() const override { return time; }
 	_ALWAYS_INLINE_ virtual bool can_create_resources_async() const override { return true; }
 
+#if defined(DEKO3D_ENABLED) || defined(DEKO3D_SHADER_BAKER)
+	// The Switch has no XR device, and multiview (single-pass stereo) shaders don't
+	// compile under uam. Report XR as disabled to the RD renderer so it never enables
+	// multiview shader groups -- while the engine can still be built WITH the XR
+	// classes (disable_xr=no), which game scripts commonly reference (XRServer,
+	// XROrigin3D, WebXRInterface...) even when running flat.
+	virtual bool is_xr_enabled() const override { return false; }
+#else
 	virtual bool is_xr_enabled() const override { return RendererCompositor::is_xr_enabled(); }
+#endif
 
 	static Error is_viable() {
 		return OK;

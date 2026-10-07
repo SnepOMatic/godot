@@ -475,6 +475,11 @@ public:
 	void shader_set_data_request_function(ShaderType p_shader_type, ShaderDataRequestFunction p_function);
 	ShaderData *shader_get_data(RID p_shader) const;
 
+	// Enumerate ALL live shaders (not just the engine's embedded set). The deko3d
+	// offline bake uses this to reach runtime-created material shaders (e.g. a
+	// StandardMaterial3D instantiated from a scene), which the embedded set omits.
+	LocalVector<RID> get_shader_list() const { return shader_owner.get_owned_list(); }
+
 	virtual RenderingServerTypes::ShaderNativeSourceCode shader_get_native_source_code(RID p_shader) const override;
 	virtual void shader_embedded_set_lock() override;
 	virtual const HashSet<RID> &shader_embedded_set_get() const override;
