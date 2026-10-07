@@ -91,6 +91,9 @@ GDScriptTokenizer::Token GDScriptTokenizerBuffer::_binary_to_token(const uint8_t
 
 	uint32_t token_type = decode_uint32(b);
 	token.type = (Token::Type)(token_type & TOKEN_MASK);
+	if (legacy_v100 && token.type >= Token::PERIOD_PERIOD_PERIOD) {
+		token.type = (Token::Type)(token.type + 1); // v100 enum lacks PERIOD_PERIOD_PERIOD.
+	}
 	if (token_type & TOKEN_BYTE_MASK) {
 		b += 4;
 	} else {
@@ -141,7 +144,8 @@ Error GDScriptTokenizerBuffer::set_code_buffer(const Vector<uint8_t> &p_buffer) 
 	ERR_FAIL_COND_V(p_buffer.size() < 12 || p_buffer[0] != 'G' || p_buffer[1] != 'D' || p_buffer[2] != 'S' || p_buffer[3] != 'C', ERR_INVALID_DATA);
 
 	int version = decode_uint32(&buf[4]);
-	ERR_FAIL_COND_V_MSG(version != TOKENIZER_VERSION, ERR_INVALID_DATA, "Binary GDScript is not compatible with this engine version.");
+	ERR_FAIL_COND_V_MSG(version != TOKENIZER_VERSION && version != TOKENIZER_VERSION_LEGACY_100, ERR_INVALID_DATA, "Binary GDScript is not compatible with this engine version.");
+	legacy_v100 = (version == TOKENIZER_VERSION_LEGACY_100);
 
 	int decompressed_size = decode_uint32(&buf[8]);
 
@@ -159,10 +163,13 @@ Error GDScriptTokenizerBuffer::set_code_buffer(const Vector<uint8_t> &p_buffer) 
 	uint32_t identifier_count = decode_uint32(&buf[0]);
 	uint32_t constant_count = decode_uint32(&buf[4]);
 	uint32_t token_line_count = decode_uint32(&buf[8]);
-	uint32_t token_count = decode_uint32(&buf[12]);
+	// v100 had an unused uint32 at offset 12, so the token count and data are 4 bytes later.
+	const int header_size = legacy_v100 ? 20 : 16;
+	ERR_FAIL_COND_V(total_len < header_size, ERR_INVALID_DATA);
+	uint32_t token_count = decode_uint32(&buf[header_size - 4]);
 
-	const uint8_t *b = &buf[16];
-	total_len -= 16;
+	const uint8_t *b = &buf[header_size];
+	total_len -= header_size;
 
 	identifiers.resize(identifier_count);
 	for (uint32_t i = 0; i < identifier_count; i++) {

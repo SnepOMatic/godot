@@ -40,6 +40,12 @@ public:
 	};
 
 	static constexpr uint32_t TOKENIZER_VERSION = 101;
+	// Godot 4.3/4.4 exports. Same encoding except a 20-byte header (an unused field at
+	// offset 12) and no PERIOD_PERIOD_PERIOD token (added for variadic functions in
+	// 4.5), so every token type from that one onward is one lower. Loaded so games
+	// exported with older 4.x editors still run.
+	static constexpr uint32_t TOKENIZER_VERSION_LEGACY_100 = 100;
+	bool legacy_v100 = false;
 	static constexpr uint32_t TOKEN_BYTE_MASK = 0x80;
 	static constexpr uint32_t TOKEN_BITS = 8;
 	static constexpr uint32_t TOKEN_MASK = (1 << (TOKEN_BITS - 1)) - 1;

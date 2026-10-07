@@ -3,17 +3,61 @@ from misc.utility.scons_hints import *
 
 Import("env")
 
-# deko3d driver (Nintendo Switch / Horizon only).
+# This driver builds in two distinct modes:
 #
-# This is a scaffold: the RenderingDeviceDriver is present and links, but does
-# not render yet. It is only compiled when the `deko3d` build flag is set, which
-# also defines DEKO3D_ENABLED and links libdeko3d (see platform/switch/detect.py).
+#  * Device mode (`deko3d=yes`, Switch only): the full RenderingDeviceDriver over
+#    deko3d. Compiles everything EXCEPT the host-only shader baker. Needs the
+#    devkitPro deko3d headers (deko3d.hpp), on the include path via detect.py.
 #
-# The deko3d headers (deko3d.h / deko3d.hpp) ship with libnx under
-# $DEVKITPRO/libnx/include, which detect.py already places on the include path.
+#  * Host baker mode (`deko3d_shader_baker=yes`, editor/tools build): ONLY the
+#    shader container + its SPIR-V->GLSL->uam baker, plus SPIRV-Cross. Does NOT
+#    compile the device/context drivers (they include deko3d.hpp, which isn't
+#    available off-device).
+#
+# Both modes may be set at once is not supported / not meaningful; device wins.
 
 env_deko3d = env.Clone()
 
 driver_obj = []
-env_deko3d.add_source_files(driver_obj, "*.cpp")
+
+if env.get("deko3d"):
+    # Device build: all sources. The baker file is guarded by DEKO3D_SHADER_BAKER
+    # (unset here) so it compiles to nothing.
+    env_deko3d.add_source_files(driver_obj, "*.cpp")
+elif env.get("deko3d_shader_baker"):
+    # Host bake tool: container + baker only, with SPIRV-Cross (GLSL).
+    baker_sources = [
+        "rendering_shader_container_deko3d.cpp",
+        "rendering_shader_container_deko3d_baker.cpp",
+        "deko3d_shader_bake.cpp",
+    ]
+
+    # SPIRV-Cross (GLSL target), mirroring drivers/metal/SCsub.
+    thirdparty_dir = "#thirdparty/spirv-cross/"
+    spirv_cross_sources = [
+        "spirv_cfg.cpp",
+        "spirv_cross.cpp",
+        "spirv_cross_parsed_ir.cpp",
+        "spirv_glsl.cpp",
+        "spirv_parser.cpp",
+    ]
+    env_deko3d.Prepend(CPPPATH=[thirdparty_dir, thirdparty_dir + "include"])
+    # SPIRV-Cross's spirv_common.hpp includes "spirv.hpp", which lives in the
+    # spirv-headers thirdparty (same path drivers/metal/SCsub adds).
+    env_deko3d.Prepend(CPPPATH=["#thirdparty/spirv-headers/include/spirv/unified1"])
+
+    # SPIRV-Cross aborts the process on error unless exceptions are enabled.
+    if "-fno-exceptions" in env_deko3d["CXXFLAGS"]:
+        env_deko3d["CXXFLAGS"].remove("-fno-exceptions")
+    env_deko3d.Append(CXXFLAGS=["-fexceptions"])
+
+    env_thirdparty = env_deko3d.Clone()
+    env_thirdparty.disable_warnings()
+    thirdparty_obj = []
+    env_thirdparty.add_source_files(thirdparty_obj, [thirdparty_dir + f for f in spirv_cross_sources])
+    env.drivers_sources += thirdparty_obj
+
+    env_deko3d.add_source_files(driver_obj, baker_sources)
+    env.Depends(driver_obj, thirdparty_obj)
+
 env.drivers_sources += driver_obj

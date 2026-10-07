@@ -34,9 +34,13 @@
 
 #include "rendering_shader_container_deko3d.h"
 
+#include "core/os/mutex.h"
+#include "core/templates/hash_map.h"
 #include "servers/rendering/rendering_device_driver.h"
 
 #include <deko3d.hpp>
+
+#include <stdio.h>
 
 class RenderingContextDriverDeko3d;
 
@@ -48,6 +52,13 @@ class RenderingContextDriverDeko3d;
 // Resource creators return null ids, command recorders are no-ops, and queries
 // return conservative defaults. See README.md for the porting plan and the
 // entry-point -> deko3d mapping.
+
+// GPU address registry (fault diagnosis): every driver allocation is recorded with a
+// description; deko3d page-fault reports are looked up here and the matching live or
+// recently freed resources are written to the error log.
+void deko3d_record_alloc(uint64_t p_addr, uint64_t p_size, const char *p_what);
+void deko3d_record_free(uint64_t p_addr, uint64_t p_present);
+void deko3d_describe_gpu_address(uint64_t p_addr, FILE *p_file);
 
 class RenderingDeviceDriverDeko3d : public RenderingDeviceDriver {
 	RenderingContextDriverDeko3d *context_driver = nullptr;
@@ -77,11 +88,52 @@ class RenderingDeviceDriverDeko3d : public RenderingDeviceDriver {
 		dk::MemBlock mem;
 		dk::CmdBuf cmdbuf;
 		uint32_t size = 0;
+		// Godot allocates several command buffers from one pool (e.g. the scene
+		// buffer and the present/blit buffer each frame). Each needs its OWN deko3d
+		// recorder + memory, or beginning one wipes the other's recorded commands.
+		// These are the private per-command-buffer recorders owned by this pool.
+		LocalVector<CommandPoolInfo *> buffer_recorders;
 	};
+
+	struct RenderPassInfo; // Referenced by CommandBufferInfo below; defined later.
+	struct FramebufferInfo;
+	struct TextureInfo;
+	struct ShaderInfo;
+	struct UniformSetInfo;
+
+public:
+	// Max Godot descriptor sets tracked per command buffer for texture resolution.
+	static constexpr uint32_t MAX_BOUND_SETS = 8;
+
+private:
+	// deko3d texture bindings per stage.
+	static constexpr uint32_t TEXTURE_BINDING_COUNT = 32;
 
 	struct CommandBufferInfo {
 		CommandPoolInfo *pool = nullptr;
 		DkCmdList list = 0; // Set by command_buffer_end(); consumed on submit.
+		DkPrimitive bound_primitive = DkPrimitive_Triangles; // Set at pipeline bind, used at draw.
+		// Whether the currently-bound pipeline has a usable shader. A shader that
+		// failed to bake/load has empty stages; recording a bind/draw/dispatch for
+		// it makes deko3d dereference a null shader at submit time. These gate the
+		// draw/dispatch recording so a missing shader is skipped, not crashed on.
+		bool render_shader_valid = false;
+		bool compute_shader_valid = false;
+		bool current_fb_is_swapchain = false; // Set in begin_render_pass; for present diagnostics.
+		// Multi-subpass tracking (mobile tonemap is a 2nd subpass). Set in
+		// begin_render_pass, advanced in next_render_subpass.
+		RenderPassInfo *cur_rp = nullptr;
+		FramebufferInfo *cur_fb = nullptr;
+		uint32_t cur_subpass = 0;
+		Rect2i cur_render_area;
+		// Currently bound shader + uniform sets, so sampled textures (whose image and
+		// sampler may live in different sets) can be resolved at draw/dispatch time.
+		ShaderInfo *gfx_shader = nullptr;
+		ShaderInfo *cmp_shader = nullptr;
+		UniformSetInfo *gfx_sets[MAX_BOUND_SETS] = {};
+		UniformSetInfo *cmp_sets[MAX_BOUND_SETS] = {};
+		bool gfx_tex_dirty = true;
+		bool cmp_tex_dirty = true;
 	};
 
 	struct FenceInfo {
@@ -92,22 +144,352 @@ class RenderingDeviceDriverDeko3d : public RenderingDeviceDriver {
 		DkFence fence = {}; // deko3d uses fences for GPU<->GPU sync too.
 	};
 
-	struct BufferInfo {
-		dk::MemBlock mem;
+	// ---- GPU memory sub-allocation ----
+	// Every deko3d memblock costs a kernel nvmap handle + its own GPU mapping, and the
+	// per-process supply of those runs out long before RAM does: a real game with
+	// thousands of small buffers/textures made dkMemBlockCreate fail (fatal). So
+	// buffers, images and shader code are carved out of large pooled memblocks; only
+	// very large resources get a dedicated block. GpuAlloc mirrors the bits of the
+	// dk::MemBlock API the driver uses, so call sites read the same.
+	enum GpuAllocKind : uint8_t {
+		GPU_ALLOC_BUFFER,
+		GPU_ALLOC_IMAGE,
+		GPU_ALLOC_CODE,
+		GPU_ALLOC_KIND_MAX,
+	};
+	struct GpuAlloc {
+		dk::MemBlock block;
+		uint64_t offset = 0;
 		uint64_t size = 0;
+		int32_t pool = -1; // Pool index within its kind, or -1 for a dedicated block.
+		uint8_t kind = GPU_ALLOC_BUFFER;
+		explicit operator bool() const { return (bool)block; }
+		// dk::MemBlock's getters aren't const; it's a thin handle, so call via a copy.
+		DkGpuAddr getGpuAddr() const { return dk::MemBlock(block).getGpuAddr() + offset; }
+		void *getCpuAddr() const {
+			void *p = dk::MemBlock(block).getCpuAddr();
+			return p ? (void *)((uint8_t *)p + offset) : nullptr;
+		}
+		uint64_t getSize() const { return size; }
+	};
+	struct GpuFreeRange {
+		uint64_t offset = 0;
+		uint64_t size = 0;
+	};
+	struct GpuPool {
+		dk::MemBlock block;
+		uint64_t size = 0;
+		LocalVector<GpuFreeRange> free_ranges; // Sorted by offset, coalesced.
+	};
+	static constexpr uint64_t GPU_POOL_SIZE = 32ull << 20;
+	static constexpr uint64_t GPU_POOL_DEDICATED_THRESHOLD = 8ull << 20;
+	LocalVector<GpuPool *> gpu_pools[GPU_ALLOC_KIND_MAX];
+	Mutex gpu_alloc_mutex;
+	static uint32_t _gpu_kind_flags(GpuAllocKind p_kind);
+	GpuAlloc _gpu_alloc(GpuAllocKind p_kind, uint64_t p_size, uint64_t p_align);
+	void _gpu_release(GpuAlloc &p_alloc);
+
+	struct BufferInfo {
+		GpuAlloc mem;
+		uint64_t size = 0; // For dynamic-persistent buffers: the size of ONE frame's copy.
+		// BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT: frame_count copies back to back; the CPU
+		// writes copy frame_idx each frame and binds add frame_idx * size (passed back
+		// by RenderingDevice as packed dynamic offsets). Matches the Vulkan driver.
+		bool dynamic = false;
+		uint32_t frame_idx = 0;
 		uint8_t *cpu_addr = nullptr;
 	};
+
+	// Forward declarations so SwapChainInfo can hold the per-image framebuffer
+	// wrappers, and so the uniform-bind helpers can reference ShaderInfo before
+	// its full definition further down.
+	struct TextureInfo;
+	struct RenderPassInfo;
+	struct FramebufferInfo;
+	struct ShaderInfo;
 
 	struct SwapChainInfo {
 		RenderingContextDriver::SurfaceID surface = 0;
 		dk::Swapchain swapchain;
 		dk::MemBlock image_mem;
 		LocalVector<dk::Image> images;
+		// Each acquired swapchain image is exposed to the compositor as a real
+		// framebuffer (wrapping the image in a TextureInfo) plus a shared
+		// single-color render pass, so the final composite/blit actually lands on
+		// the presented image.
+		LocalVector<TextureInfo *> image_textures;
+		LocalVector<FramebufferInfo *> framebuffers;
+		RenderPassInfo *render_pass = nullptr;
 		uint32_t width = 0;
 		uint32_t height = 0;
 		int acquired_slot = -1;
 		bool valid = false;
 	};
+
+	struct TextureInfo {
+		dk::Image image;
+		dk::ImageLayout layout;
+		GpuAlloc mem;
+		DkImageFormat dk_format = DkImageFormat_None;
+		DataFormat godot_format = DATA_FORMAT_MAX;
+		uint32_t width = 1;
+		uint32_t height = 1;
+		uint32_t depth = 1;
+		uint32_t layers = 1;
+		uint32_t mipmaps = 1;
+		DkImageType dk_type = DkImageType_2D;
+		uint32_t dk_flags = 0;
+		bool is_depth = false;
+		bool owns_memory = true; // false for shared / from-extension textures.
+		uint32_t image_slot = UINT32_MAX; // Image descriptor, allocated lazily (_texture_image_slot).
+		// Channel swizzle of this texture/view (Godot TextureView), applied in its image descriptor.
+		DkImageSwizzle swizzle[4] = { DkImageSwizzle_Red, DkImageSwizzle_Green, DkImageSwizzle_Blue, DkImageSwizzle_Alpha };
+		int godot_swizzle[4] = { 0, 0, 0, 0 }; // TEMP: raw Godot values for logging.
+	};
+
+	struct SamplerInfo {
+		dk::Sampler sampler;
+		uint32_t sampler_slot = UINT32_MAX; // Sampler descriptor, allocated lazily (_sampler_slot).
+	};
+
+	struct VertexFormatInfo {
+		LocalVector<DkVtxAttribState> attribs;
+		LocalVector<DkVtxBufferState> buffers;
+	};
+
+	// One resolved sampled-texture (combined image+sampler) binding: the packed
+	// deko3d texture handle plus the descriptor slots it owns (freed with the set).
+	struct TextureBinding {
+		uint32_t binding = 0;
+		DkResHandle handle = 0;
+		uint32_t image_slot = UINT32_MAX;
+		uint32_t sampler_slot = UINT32_MAX;
+	};
+
+	struct UniformSetInfo {
+		LocalVector<BoundUniform> uniforms;
+		LocalVector<TextureBinding> texture_bindings;
+		uint32_t set_index = 0; // Godot descriptor-set index; needed for flat-binding lookup.
+	};
+
+	// Binds one uniform set's buffer resources onto the command buffer for the
+	// given stages. Texture/image (descriptor) uniforms are handled separately.
+	void _bind_uniform_set_buffers(CommandBufferInfo *p_cbi, const ShaderInfo *p_shader, const UniformSetInfo *p_set, const DkStage *p_stages, uint32_t p_stage_count, uint32_t p_dynamic_offsets, uint32_t &r_dynamic_shift);
+
+	// ---- Sampled-texture resolution ----
+	// The baker appends a per-stage table to each DKSH: which GL texture binding
+	// samples which (image, sampler) pair, located by Godot (set, binding). Parsed in
+	// shader_create_from_container; resolved against the bound sets at draw time.
+	static constexpr uint32_t TEX_TABLE_MAGIC = 0x42544B44; // "DKTB"; MUST match the baker.
+	static constexpr uint32_t TEX_TABLE_MAGIC_V2 = 0x32544B44; // "DKT2": + vertex-ID location.
+	static constexpr uint32_t TEX_SAMPLER_SAME_UNIFORM = 0xFFFFFFFE; // SAMPLER_WITH_TEXTURE.
+	static constexpr uint32_t TEX_SAMPLER_DEFAULT = 0xFFFFFFFF; // No sampler: default.
+	struct TexEntry {
+		uint32_t binding = 0;
+		uint32_t count = 1;
+		uint32_t image_set = 0;
+		uint32_t image_binding = 0;
+		uint32_t sampler_set = TEX_SAMPLER_DEFAULT;
+		uint32_t sampler_binding = 0;
+	};
+	uint32_t default_sampler_slot = UINT32_MAX;
+	struct DeferredSlot {
+		uint32_t slot = 0;
+		bool is_image = true;
+		uint64_t present_index = 0;
+	};
+	LocalVector<DeferredSlot> deferred_slots;
+
+	// TEMP use-after-free guard: every live TextureInfo/BufferInfo pointer. Bindings
+	// check it so a freed object is reported (once) and skipped instead of turning
+	// into a garbage GPU address / page fault.
+	HashMap<const void *, uint8_t> dbg_live_objs;
+	Mutex dbg_live_mutex;
+	void _live_add(const void *p_obj);
+	void _live_remove(const void *p_obj);
+	bool _live_check(const void *p_obj, const char *p_what, const String &p_ctx);
+	void _defer_slot_release(bool p_is_image, uint32_t p_slot);
+	uint32_t _texture_image_slot(TextureInfo *p_tex);
+	uint32_t _sampler_slot(SamplerInfo *p_smp);
+	static const BoundUniform *_find_bound_uniform(UniformSetInfo *const *p_sets, uint32_t p_set, uint32_t p_binding);
+	void _resolve_textures(CommandBufferInfo *p_cbi, ShaderInfo *p_shader, UniformSetInfo *const *p_sets);
+
+	// ---- Texture/image descriptor subsystem ----
+	// deko3d samples through a bound image-descriptor set + sampler-descriptor
+	// set; a texture handle (dkMakeTextureHandle) packs an (image, sampler)
+	// descriptor-index pair. We keep one global pool of each, allocate slots per
+	// uniform set (freed on uniform_set_free), rebind both sets at the start of
+	// each command buffer, and bind the per-binding handles at draw setup.
+	dk::MemBlock image_descriptor_mem;
+	dk::MemBlock sampler_descriptor_mem;
+	uint8_t *image_descriptor_cpu = nullptr;
+	uint8_t *sampler_descriptor_cpu = nullptr;
+	uint32_t image_descriptor_capacity = 0;
+	uint32_t sampler_descriptor_capacity = 0;
+	uint32_t image_descriptor_high_water = 0;
+	uint32_t sampler_descriptor_high_water = 0;
+	LocalVector<uint32_t> image_descriptor_free;
+	LocalVector<uint32_t> sampler_descriptor_free;
+
+	Error _init_descriptor_pools();
+	uint32_t _descriptor_alloc(LocalVector<uint32_t> &p_free, uint32_t &r_high_water, uint32_t p_capacity);
+	void _descriptor_release(LocalVector<uint32_t> &p_free, uint32_t p_slot);
+
+	// ---- Push constants ----
+	// The shader bake emits Godot's push-constant block as a std140 UBO pinned to
+	// this reserved binding (uam's native small-constant vehicle is a uniform
+	// buffer). command_bind_push_constants uploads the data into a per-frame
+	// scratch ring and binds it here. MUST match the baker's
+	// DEKO3D_PUSH_CONSTANT_UBO_BINDING.
+	static constexpr uint32_t PUSH_CONSTANT_UBO_BINDING = 4;
+	// std430 push-constant blocks (mixed types / arrays) that can't be a std140 UBO
+	// are baked as a std430 SSBO at this reserved binding instead. The push data is
+	// bound to BOTH the UBO and SSBO slots every draw; each shader reads whichever
+	// its bake chose. MUST match the baker's DEKO3D_PUSH_CONSTANT_SSBO_BINDING.
+	static constexpr uint32_t PUSH_CONSTANT_SSBO_BINDING = 15;
+	// Specialization constants. The baker rewrites every spec constant into a read
+	// from this reserved UBO (std140 { uvec4 mask; uvec4 v[32]; }); each pipeline
+	// gets an immutable block holding its values, bound on pipeline bind. MUST match
+	// the baker's DEKO3D_SPEC_CONSTANT_UBO_BINDING.
+	static constexpr uint32_t SPEC_CONSTANT_UBO_BINDING = 14;
+	static constexpr uint32_t SPEC_CONSTANT_MAX = 128;
+	static constexpr uint32_t SPEC_CONSTANT_BLOCK_SIZE = 16 + SPEC_CONSTANT_MAX * 4; // 528 bytes.
+	static constexpr uint32_t SPEC_CONSTANT_SLOT_SIZE = 768; // Block rounded up to UBO alignment (256).
+	static constexpr uint32_t SPEC_CONSTANT_ARENA_SIZE = 2u << 20;
+	LocalVector<dk::MemBlock> spec_arenas;
+	uint32_t spec_arena_offset = 0;
+	DkGpuAddr _alloc_spec_block(VectorView<PipelineSpecializationConstant> p_consts);
+	static constexpr uint64_t PUSH_CONSTANT_RING_SIZE = 1u << 20; // 1 MiB per frame ring.
+	dk::MemBlock push_constant_mem;
+	uint8_t *push_constant_cpu = nullptr;
+	uint64_t push_constant_offset = 0; // Absolute offset into the ring (within the current region).
+	uint32_t push_constant_region = 0; // Region of the frame currently being recorded.
+
+	// deko3d/uam doesn't wire the gl_VertexID/gl_VertexIndex builtin, so the baker
+	// rewrites it into a Location input (VERTEX_ID_LOCATION) fed by this buffer,
+	// which holds [0,1,2,...]. Bound at VERTEX_ID_BUFFER_SLOT with stride 4, so the
+	// attribute value at vertex/index N is N -- i.e., the correct vertex ID.
+	// The vertex-ID input's LOCATION is chosen per shader by the baker (highest location
+	// the shader leaves free; uam only accepts 0..15) and stored in the DKSH trailer
+	// (ShaderInfo::vertex_id_location). Its buffer always uses the last slot.
+	static constexpr uint32_t VERTEX_ID_BUFFER_SLOT = DK_MAX_VERTEX_BUFFERS - 1;
+	static constexpr uint32_t VERTEX_ID_COUNT = 1u << 16; // Max distinct vertex IDs (65536).
+	dk::MemBlock vertex_id_mem;
+	// Deferred GPU-memory destruction (see _defer_destroy).
+	struct DeferredMem {
+		GpuAlloc mem;
+		uint64_t present_index = 0;
+	};
+	static constexpr uint64_t DEFERRED_DESTROY_PRESENTS = 4;
+	LocalVector<DeferredMem> deferred_mem;
+	uint64_t present_counter = 0;
+	void _defer_destroy(GpuAlloc &p_mem);
+	void _process_deferred_destroys(bool p_all);
+
+	// The single deko3d queue shared by every Godot command queue (see
+	// command_queue_create).
+	dk::Queue shared_queue;
+	uint32_t shared_queue_refs = 0;
+
+	int dbg_cb_events = 0; // TEMP command-buffer lifecycle trace.
+	// TEMP periodic frame summary (printed every DBG_SUMMARY_PERIOD presents).
+	static constexpr uint64_t DBG_SUMMARY_PERIOD = 300;
+	uint32_t dbg_sum_passes = 0;
+	uint32_t dbg_sum_swapchain_passes = 0;
+	uint32_t dbg_sum_draws = 0;
+	uint32_t dbg_sum_draws_skipped = 0;
+	uint32_t dbg_sum_dispatches = 0;
+	uint32_t dbg_sum_dispatches_skipped = 0;
+	HashMap<uint64_t, uint32_t> dbg_sum_pass_sizes; // (w << 32 | h) -> count
+	int dbg_mem_logs = 0; // TEMP GPU memory create/free/destroy trace.
+	int64_t dbg_mem_total = 0; // TEMP memory accounting (see _dbg_mem_account).
+	int64_t dbg_mem_logged_step = 0;
+	void _dbg_mem_account(int64_t p_delta, const char *p_what);
+
+	// Default texture bound to every texture slot at command-buffer start (see
+	// _bind_default_textures).
+	TextureInfo *default_texture = nullptr;
+	DkResHandle default_texture_handle = 0;
+	void _bind_default_textures(DkCmdBuf p_cmd);
+	int dbg_skip_mask = -1; // TEMP draw-isolation switch (see _dbg_skip_mask).
+	// TEMP debug overlay ('++ deko3d-overlay=WxH'): blit the most recent offscreen
+	// color target of that size into the screen's top-left corner.
+	int dbg_overlay_w = -1;
+	int dbg_overlay_h = -1;
+	TextureInfo *dbg_overlay_src = nullptr;
+	int _dbg_skip_mask();
+
+	// deko3d has no render-pass object; rendering binds render targets directly.
+	// RenderPassInfo just records the attachment load/store config + which
+	// attachment indices are color vs depth, consumed at command_begin_render_pass.
+	struct SubpassData {
+		LocalVector<uint32_t> color_attachments; // indices into RenderPassInfo::attachments
+		LocalVector<uint32_t> input_attachments; // read as textures (deko3d has no native subpass input)
+		// MSAA resolve targets, paired with color_references by index (UINT32_MAX = none).
+		// deko3d textures here are always single-sample, so a "resolve" is a plain copy
+		// performed when the subpass ends (_resolve_subpass).
+		LocalVector<uint32_t> resolve_pairs_src; // attachment index of the color source
+		LocalVector<uint32_t> resolve_pairs_dst; // attachment index of the resolve target
+		int32_t depth_attachment = -1;
+	};
+	void _resolve_subpass(CommandBufferInfo *p_cbi);
+	void _copy_whole_image(DkCmdBuf p_cmd, TextureInfo *p_src, TextureInfo *p_dst, uint32_t p_src_layer, uint32_t p_src_mip, uint32_t p_dst_layer, uint32_t p_dst_mip);
+
+	struct RenderPassInfo {
+		LocalVector<Attachment> attachments;
+		LocalVector<SubpassData> subpasses;
+		// Subpass 0's color/depth, kept for the existing begin-pass path.
+		LocalVector<uint32_t> color_attachments;
+		int32_t depth_attachment = -1;
+	};
+
+	struct FramebufferInfo {
+		LocalVector<TextureID> attachments;
+		uint32_t width = 0;
+		uint32_t height = 0;
+		bool is_swapchain = false; // Presented image; used for present-path diagnostics.
+	};
+
+	struct ShaderInfo {
+		LocalVector<dk::Shader> stages; // One dk::Shader per pipeline stage.
+		LocalVector<GpuAlloc> code_blocks; // GPU code backing each stage; must outlive the shader.
+		LocalVector<ShaderStage> stage_kinds;
+		ShaderReflection reflection;
+		// (set<<20 | binding) -> flat per-type GL binding, matching the bake. See
+		// _build_flat_binding_map / the baker's identical derivation.
+		HashMap<uint64_t, uint32_t> flat_binding;
+		LocalVector<LocalVector<TexEntry>> tex_tables; // Per stage, parallel to stages.
+		uint32_t vertex_id_location = UINT32_MAX; // Vertex-ID input location (baker-chosen), or none.
+		String name; // Shader name from the container (diagnostics).
+		bool valid = false;
+	};
+
+	// Builds the shared flat per-type binding map from a shader's reflection.
+	static void _build_flat_binding_map(ShaderInfo *p_shader);
+	// Looks up the flat binding for (set, binding); returns p_binding unchanged if
+	// absent (shouldn't happen for reflected uniforms).
+	static uint32_t _flat_binding(const ShaderInfo *p_shader, uint32_t p_set, uint32_t p_binding);
+
+	struct PipelineInfo {
+		ShaderInfo *shader = nullptr;
+		VertexFormatInfo *vertex_format = nullptr; // Null for compute / no vertex input.
+		bool is_compute = false;
+		// Fixed-function state, translated from the RD pipeline params and replayed
+		// onto the command buffer at bind time (deko3d has no monolithic PSO).
+		dk::RasterizerState rasterizer;
+		dk::ColorState color;
+		dk::ColorWriteState color_write;
+		dk::DepthStencilState depth_stencil;
+		// Per-color-attachment blend equations (bound with dkCmdBufBindBlendStates).
+		dk::BlendState blend[8];
+		uint32_t blend_count = 0;
+		DkPrimitive primitive = DkPrimitive_Triangles;
+		DkGpuAddr spec_addr = 0; // This pipeline's spec-constant block (see SPEC_CONSTANT_UBO_BINDING).
+	};
+
+	// Loads one DKSH module (control + code) into a dk::Shader, allocating a GPU
+	// code block. Returns false on a bad/again-unbaked (non-DKSH) blob.
+	bool _load_dksh(const uint8_t *p_data, uint64_t p_size, dk::Shader &r_shader, GpuAlloc &r_code_block);
 
 	// Command buffers append to a scratch memory ring; grown lazily. Kept simple
 	// for bring-up (single fixed block per pool).

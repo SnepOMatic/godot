@@ -877,6 +877,18 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 	bool reverse_cull = p_render_data->scene_data->cam_transform.basis.determinant() < 0;
 	bool merge_transparent_pass = true; // If true: we can do our transparent pass in the same pass as our opaque pass.
 	bool using_subpass_post_process = true; // If true: we can do our post processing in a subpass
+#if defined(DEKO3D_ENABLED) || defined(DEKO3D_SHADER_BAKER)
+	// deko3d has no tile-local input attachments: reading a render target as a
+	// texture *within* the same render pass (what the subpass tonemap does) returns
+	// stale/black even with a full barrier, because there's no way to force the HDR
+	// to memory mid-pass in the RD command model. Disable subpass post-processing so
+	// the tonemap runs as a SEPARATE pass (scene -> HDR to memory -> separate tonemap
+	// pass sampling the HDR as a normal texture), which the deko3d driver handles.
+	// Gated for the device build (DEKO3D_ENABLED) AND the offline baker
+	// (DEKO3D_SHADER_BAKER) so both agree on the pass structure and the baker
+	// produces the separate-pass tonemap variant the device will request.
+	using_subpass_post_process = false;
+#endif
 	RendererRD::MaterialStorage::Samplers samplers;
 	bool hdr_render_target = false;
 

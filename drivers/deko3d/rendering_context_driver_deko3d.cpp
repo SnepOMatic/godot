@@ -36,6 +36,10 @@
 
 #include "core/string/print_string.h"
 
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
 RenderingContextDriverDeko3d::RenderingContextDriverDeko3d() {
 	device_info.name = "NVIDIA Tegra X1 (deko3d)";
 	device_info.vendor = Vendor::VENDOR_NVIDIA;
@@ -48,10 +52,30 @@ RenderingContextDriverDeko3d::~RenderingContextDriverDeko3d() {
 	}
 }
 
+// deko3d reports API misuse and GPU faults through this callback. Without one it
+// aborts the process silently, so log every report straight to the SD card (unbuffered,
+// survives the process dying) and to stderr.
+static void _deko3d_debug_callback(void *p_userdata, const char *p_context, DkResult p_result, const char *p_message) {
+	FILE *f = fopen("sdmc:/godot/deko3d_errors.txt", "a");
+	if (f) {
+		fprintf(f, "deko3d error: context=%s result=%d msg=%s\n", p_context ? p_context : "(null)", (int)p_result, p_message ? p_message : "(null)");
+		// GPU page fault: identify which driver allocation (live or recently freed)
+		// contains the faulting address.
+		if (p_message && strncmp(p_message, "  Address: 0x", 13) == 0) {
+			deko3d_describe_gpu_address(strtoull(p_message + 13, nullptr, 16), f);
+		}
+		fclose(f);
+	}
+	fprintf(stderr, "deko3d error: context=%s result=%d msg=%s\n", p_context ? p_context : "(null)", (int)p_result, p_message ? p_message : "(null)");
+	fflush(stderr);
+}
+
 Error RenderingContextDriverDeko3d::initialize() {
 	// Bring up the single Tegra device. deko3d's C++ maker throws via the error
 	// callback rather than returning; keep this defensive for the scaffold.
-	device = dk::DeviceMaker{}.create();
+	// NOTE: deko3d 0.5.0 (installed) has no YAxisPointsDown device flag (added in a
+	// later version), so Y orientation is handled at the viewport level instead.
+	device = dk::DeviceMaker{}.setCbDebug(_deko3d_debug_callback).create();
 	if (!device) {
 		ERR_PRINT("deko3d: dk::DeviceMaker::create() returned a null device.");
 		return ERR_CANT_CREATE;

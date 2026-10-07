@@ -580,7 +580,17 @@ void SceneShaderForwardMobile::init(const String p_defines) {
 	RendererRD::MaterialStorage *material_storage = RendererRD::MaterialStorage::get_singleton();
 
 	// Store whether the shader will prefer using the FP16 variant.
+#ifdef DEKO3D_SHADER_BAKER
+	// The deko3d bake runs on desktop Vulkan (which reports SUPPORTS_HALF_FLOAT),
+	// but the on-device deko3d driver never supports FP16 (uam has no FP16
+	// extension: "#error No extension available for FP16"). If the bake used FP16
+	// here it would compile material variants the device never requests (and that
+	// uam can't build), while the FP32 variants the device DOES request go unbaked.
+	// Force FP32 so the baked pack matches what the device asks for.
+	use_fp16 = false;
+#else
 	use_fp16 = RD::get_singleton()->has_feature(RD::SUPPORTS_HALF_FLOAT);
+#endif
 
 	emulate_point_size = !RD::get_singleton()->has_feature(RD::SUPPORTS_POINT_SIZE);
 

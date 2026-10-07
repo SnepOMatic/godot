@@ -39,6 +39,8 @@ for name, path in env.module_list.items():
 
     if env.modules_sources:
         lib = env_modules.add_library("module_%s" % name, env.modules_sources)
+        # Keep module archives after the generated registration archive so
+        # their init/uninit symbols resolve for the module registration code.
         env.Prepend(LIBS=[lib])
 
     if env["tests"]:

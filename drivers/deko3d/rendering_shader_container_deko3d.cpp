@@ -28,7 +28,7 @@
 /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
 /**************************************************************************/
 
-#ifdef DEKO3D_ENABLED
+#if defined(DEKO3D_ENABLED) || defined(DEKO3D_SHADER_BAKER)
 
 #include "rendering_shader_container_deko3d.h"
 
@@ -41,9 +41,17 @@ uint32_t RenderingShaderContainerDeko3d::_format_version() const {
 }
 
 bool RenderingShaderContainerDeko3d::_set_code_from_spirv(const ReflectShader &p_shader) {
-	// TODO: transpile SPIR-V -> GLSL (SPIRV-Cross) -> DKSH (uam), or SPIR-V -> NV asm.
-	// Until a shader path exists the deko3d backend cannot accept shaders.
+#ifdef DEKO3D_SHADER_BAKER
+	// Host-only bake path: SPIR-V -> GLSL (SPIRV-Cross) -> DKSH (uam). Implemented
+	// in the desktop bake tool build, where SPIRV-Cross and the uam binary are
+	// available. See rendering_shader_container_deko3d_baker.cpp.
+	return _bake_code_from_spirv(p_shader);
+#else
+	// On device, deko3d cannot compile shaders. They must be baked offline into a
+	// .god with the desktop tool; the container is only deserialized here.
+	ERR_PRINT_ONCE("deko3d: on-device shader compilation is not supported. Bake the game into a .god with the desktop tool.");
 	return false;
+#endif
 }
 
 Ref<RenderingShaderContainer> RenderingShaderContainerFormatDeko3d::create_container() const {
@@ -60,4 +68,4 @@ RenderingShaderContainerFormatDeko3d::ShaderSpirvVersion RenderingShaderContaine
 	return SHADER_SPIRV_VERSION_1_3;
 }
 
-#endif // DEKO3D_ENABLED
+#endif // DEKO3D_ENABLED || DEKO3D_SHADER_BAKER

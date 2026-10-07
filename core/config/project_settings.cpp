@@ -690,6 +690,22 @@ Error ProjectSettings::_setup(const String &p_path, const String &p_main_pack, b
 		bool ok = _load_resource_pack(p_main_pack, false, 0, true);
 		ERR_FAIL_COND_V_MSG(!ok, ERR_CANT_OPEN, vformat("Cannot open resource pack '%s'.", p_main_pack));
 
+#ifdef HORIZON_ENABLED
+		// Switch: if the engine-picker passed a baked deko3d shader cache
+		// (--switch-dksh, forwarded via the environment), overlay it now so
+		// res://.godot/shader_cache resolves into the baked DKSH containers.
+		// RendererCompositorRD then loads them at init instead of compiling
+		// shaders on-device (which deko3d cannot do).
+		String deko3d_cache = OS::get_singleton()->get_environment("GODOT_DEKO3D_SHADER_CACHE");
+		if (!deko3d_cache.is_empty()) {
+			if (_load_resource_pack(deko3d_cache, true, 0, false)) {
+				print_verbose("Switch: mounted deko3d shader cache overlay: " + deko3d_cache);
+			} else {
+				WARN_PRINT("Switch: failed to mount deko3d shader cache overlay: " + deko3d_cache);
+			}
+		}
+#endif
+
 		Error err = _load_settings_text_or_binary("res://project.godot", "res://project.binary");
 #ifdef OVERRIDE_ENABLED
 		if (err == OK && !p_ignore_override) {

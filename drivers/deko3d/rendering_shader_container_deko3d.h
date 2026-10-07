@@ -30,7 +30,10 @@
 
 #pragma once
 
-#ifdef DEKO3D_ENABLED
+// Available in the on-device driver build (DEKO3D_ENABLED) and in the host-side
+// shader bake tool (DEKO3D_SHADER_BAKER), which needs the container + format to
+// transpile/bake without the device driver.
+#if defined(DEKO3D_ENABLED) || defined(DEKO3D_SHADER_BAKER)
 
 #include "servers/rendering/rendering_shader_container.h"
 
@@ -54,6 +57,12 @@ protected:
 	virtual uint32_t _format() const override;
 	virtual uint32_t _format_version() const override;
 	virtual bool _set_code_from_spirv(const ReflectShader &p_shader) override;
+
+#ifdef DEKO3D_SHADER_BAKER
+	// Host-only: SPIR-V -> GLSL (SPIRV-Cross) -> DKSH (uam). Defined in
+	// rendering_shader_container_deko3d_baker.cpp, compiled only in the bake tool.
+	bool _bake_code_from_spirv(const ReflectShader &p_shader);
+#endif
 };
 
 class RenderingShaderContainerFormatDeko3d : public RenderingShaderContainerFormat {
@@ -66,4 +75,4 @@ public:
 	virtual ~RenderingShaderContainerFormatDeko3d() = default;
 };
 
-#endif // DEKO3D_ENABLED
+#endif // DEKO3D_ENABLED || DEKO3D_SHADER_BAKER

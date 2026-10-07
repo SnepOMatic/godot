@@ -409,6 +409,17 @@ void ShaderRD::_compile_variant(uint32_t p_variant, CompileData p_data) {
 		return; // Variant is disabled, return.
 	}
 
+	// TEMP deko3d diagnostic: reaching here on-device means the baked pack was
+	// missing this exact (shader, group, variant), so it's falling back to a
+	// runtime compile (which the device can't do). Names precisely what to bake.
+	{
+		static int s_deko_miss = 0;
+		if (s_deko_miss < 40) {
+			s_deko_miss++;
+			print_line(vformat("deko3d MISS: shader='%s' group=%d variant=%d ver_sha=%s", name, (int)p_data.group, (int)variant, _version_get_sha1(p_data.version)));
+		}
+	}
+
 	Vector<String> variant_stage_sources = _build_variant_stage_sources(variant, p_data);
 	Vector<RD::ShaderStageSPIRVData> variant_stages = compile_stages(variant_stage_sources, dynamic_buffers);
 	ERR_FAIL_COND(variant_stages.is_empty());
@@ -602,6 +613,26 @@ static const uint32_t cache_file_version = 4;
 
 String ShaderRD::_get_cache_file_relative_path(Version *p_version, int p_group, const String &p_api_name) {
 	String sha1 = _version_get_sha1(p_version);
+	// TEMP deko3d diagnostic: dump the version-hash inputs for SceneForwardMobile so
+	// the bake (Vulkan) and device (deko3d) shas can be diffed to find the divergent
+	// define/global. Fires on both sides (bake writes cache paths, device computes
+	// them to look them up).
+	if (name == String("SceneForwardMobileShaderRD")) {
+		static int s_h = 0;
+		if (s_h < 60) {
+			s_h++;
+			String defs;
+			for (int i = 0; i < p_version->custom_defines.size(); i++) {
+				defs += "|" + String(p_version->custom_defines[i].get_data());
+			}
+			print_line(vformat("deko3d VERSHA sha=%s group=%d ulen=%d vglen=%d fglen=%d defs=%s",
+					sha1, p_group,
+					(int)String(p_version->uniforms.get_data()).length(),
+					(int)String(p_version->vertex_globals.get_data()).length(),
+					(int)String(p_version->fragment_globals.get_data()).length(),
+					defs));
+		}
+	}
 	return name.path_join(group_sha256[p_group]).path_join(sha1) + "." + p_api_name + ".cache";
 }
 
@@ -885,6 +916,9 @@ bool ShaderRD::version_is_valid(RID p_version) {
 }
 
 bool ShaderRD::version_free(RID p_version) {
+	if (keep_versions_for_capture && version_owner.owns(p_version)) {
+		return true; // Kept for the deko3d capture bake (see keep_versions_for_capture).
+	}
 	if (version_owner.owns(p_version)) {
 		{
 			MutexLock lock(versions_mutex);
@@ -1037,6 +1071,12 @@ void ShaderRD::_initialize_cache() {
 		}
 
 		group_sha256[E.key] = hash_build.as_string().sha256_text();
+
+		// TEMP DIAGNOSTIC: dump the group-hash inputs so a host bake and the device
+		// can be diffed to find cross-driver config mismatches.
+		if (name.contains("SceneForwardMobile")) {
+			print_line(vformat("[grouphash] %s group %d sha=%s general_defines=<<%s>>", name, E.key, group_sha256[E.key], String(general_defines.get_data()).replace("\n", "\\n")));
+		}
 
 		if (!shader_cache_user_dir.is_empty()) {
 			// Validate if it's possible to write to all the directories required by in the user directory.

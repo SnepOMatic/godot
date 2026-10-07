@@ -293,6 +293,12 @@ static bool include_docs_in_extension_api_dump = false;
 static bool validate_extension_api = false;
 static String validate_extension_api_file;
 #endif
+#ifdef DEKO3D_SHADER_BAKER
+#include "drivers/deko3d/deko3d_shader_bake.h"
+#include "servers/rendering/renderer_rd/shader_rd.h"
+static String deko3d_bake_path;
+static String deko3d_capture_path;
+#endif
 bool profile_gpu = false;
 
 // Constants.
@@ -1760,6 +1766,44 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 #endif // MODULE_GDSCRIPT_ENABLED
 #endif // TOOLS_ENABLED
 
+#ifdef DEKO3D_SHADER_BAKER
+		} else if (arg == "--deko3d-capture") {
+			// "Play to bake": run the game normally (with a real RD renderer, e.g.
+			// --rendering-driver vulkan --rendering-method mobile); every shader
+			// version it creates -- including runtime-built materials -- is kept, and
+			// all are baked to the given .dksh when the game exits.
+			if (N) {
+				deko3d_capture_path = N->get();
+				N = N->next();
+			} else {
+				OS::get_singleton()->print("Missing output .dksh path for --deko3d-capture, aborting.\n");
+				goto error;
+			}
+			ShaderRD::keep_versions_for_capture = true;
+			// Same device-matching feature override as --deko3d-bake (see below).
+			if (ProjectSettings::get_singleton() != nullptr) {
+				ProjectSettings::get_singleton()->set("_custom_features", "mobile");
+			}
+		} else if (arg == "--deko3d-bake") {
+			// Host bake tool: bake registered RD shaders to a .dksh pack and exit.
+			// Run with a real RD renderer (e.g. --rendering-driver vulkan) so the
+			// embedded shaders exist.
+			if (N) {
+				deko3d_bake_path = N->get();
+				N = N->next();
+			} else {
+				OS::get_singleton()->print("Missing output .dksh path for --deko3d-bake, aborting.\n");
+				goto error;
+			}
+			// The Switch device is a "mobile"-class target, so it resolves the
+			// .mobile ProjectSettings overrides (e.g. texture_array_reflections =
+			// false). Advertise the "mobile" feature here so this desktop bake
+			// resolves the same overrides and produces matching shader group
+			// hashes; otherwise the device cache-misses every scene shader.
+			if (ProjectSettings::get_singleton() != nullptr) {
+				ProjectSettings::get_singleton()->set("_custom_features", "mobile");
+			}
+#endif
 		} else if (arg == "--path") { // set path of project to start or edit
 #if defined(OVERRIDE_PATH_ENABLED)
 			if (N) {
@@ -2601,6 +2645,9 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 #endif
 #ifdef METAL_ENABLED
 			available_drivers.push_back("metal");
+#endif
+#ifdef DEKO3D_ENABLED
+			available_drivers.push_back("deko3d");
 #endif
 		}
 #ifdef GLES3_ENABLED
@@ -4276,6 +4323,14 @@ int Main::start() {
 		return EXIT_SUCCESS;
 	}
 
+#ifdef DEKO3D_SHADER_BAKER
+	if (!deko3d_bake_path.is_empty()) {
+		Error deko3d_bake_err = deko3d_bake_shaders(deko3d_bake_path);
+		OS::get_singleton()->set_exit_code(deko3d_bake_err == OK ? EXIT_SUCCESS : EXIT_FAILURE);
+		return EXIT_SUCCESS;
+	}
+#endif
+
 	// GDExtension API and interface.
 	{
 		if (dump_gdextension_interface) {
@@ -5215,6 +5270,19 @@ void Main::cleanup(bool p_force) {
 	if (!p_force) {
 		ERR_FAIL_COND(!_start_success);
 	}
+
+#ifdef DEKO3D_SHADER_BAKER
+	// "Play to bake" capture: bake every shader version seen during play, while the
+	// renderer is still fully alive and printing still works.
+	if (!deko3d_capture_path.is_empty()) {
+		print_line("deko3d capture: game exited, baking captured shader versions...");
+		const Error cap_err = deko3d_bake_shaders(deko3d_capture_path);
+		ShaderRD::keep_versions_for_capture = false;
+		if (cap_err != OK) {
+			OS::get_singleton()->set_exit_code(EXIT_FAILURE);
+		}
+	}
+#endif
 
 	// Printing in the usual way can become problematic during/after cleanup.
 	CoreGlobals::print_ready = false;

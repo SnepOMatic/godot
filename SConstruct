@@ -198,6 +198,7 @@ opts.Add(BoolVariable("vulkan", "Enable the Vulkan rendering driver", True))
 opts.Add(BoolVariable("opengl3", "Enable the OpenGL/GLES3 rendering driver", True))
 opts.Add(BoolVariable("d3d12", "Enable the Direct3D 12 rendering driver on supported platforms", False))
 opts.Add(BoolVariable("metal", "Enable the Metal rendering driver on supported platforms (Apple arm64 only)", False))
+opts.Add(BoolVariable("deko3d_shader_baker", "Build the host-side deko3d shader baker (SPIR-V->GLSL->uam) into an editor/tools build", False))
 opts.Add(BoolVariable("use_volk", "Use the volk library to load the Vulkan loader dynamically", True))
 opts.Add(BoolVariable("accesskit", "Enable the AccessKit driver for screen reader support", True))
 opts.Add(BoolVariable("angle", "Enable the ANGLE rendering driver for OpenGL ES 3.0 on supported platforms", True))
@@ -438,6 +439,12 @@ for key, value in flag_list.items():
 
 # Update the environment to take platform-specific options into account.
 opts.Update(env, {**ARGUMENTS, **env.Dictionary()})
+
+# The deko3d shader baker is a host-side tool compiled into an editor/tools build
+# (never the on-device Switch template). Expose the define globally so the editor
+# export-plugin registration and the guarded container baker pick it up.
+if env["deko3d_shader_baker"]:
+    env.Append(CPPDEFINES=["DEKO3D_SHADER_BAKER"])
 
 # Detect modules.
 modules_detected = OrderedDict()

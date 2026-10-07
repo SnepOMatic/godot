@@ -231,6 +231,17 @@ public:
 
 	bool version_free(RID p_version);
 
+	// deko3d "play to bake" capture (--deko3d-capture): while set, shader versions
+	// are never freed, so materials a game creates and destroys at runtime remain
+	// available to the bake that runs at exit.
+	static inline bool keep_versions_for_capture = false;
+
+	// Enumerate every version this shader currently owns. The deko3d offline bake
+	// uses this to reach material versions that exist at bake time but aren't
+	// returned by any material's get_native_shader_and_version() (e.g. a
+	// StandardMaterial3D's specialized version), which the per-material walk misses.
+	LocalVector<RID> get_version_list() const { return version_owner.get_owned_list(); }
+
 	// Enable/disable variants for things that you know won't be used at engine initialization time .
 	void set_variant_enabled(int p_variant, bool p_enabled);
 	bool is_variant_enabled(int p_variant) const;

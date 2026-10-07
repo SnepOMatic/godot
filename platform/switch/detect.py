@@ -39,6 +39,23 @@ def get_flags():
         # Embree is not a good fit for aarch64-none-elf.
         "module_raycast_enabled": False,
         "module_upnp_enabled": False,
+        # Editor/import-only and unsupported modules a runtime template never
+        # needs. Disabling them also avoids the RD-module registration mismatches
+        # (betsy/lightmapper_rd/glslang/etc.) seen when RD_ENABLED is on.
+        "module_camera_enabled": False,
+        "module_lightmapper_rd_enabled": False,
+        "module_betsy_enabled": False,
+        "module_cvtt_enabled": False,
+        "module_xatlas_unwrap_enabled": False,
+        # deko3d loads baked DKSH shaders and the GL path compiles GLSL via the
+        # driver; no runtime GLSL->SPIR-V (glslang) is needed on device.
+        "module_glslang_enabled": False,
+        # XR classes stay compiled in: game scripts often reference XRServer /
+        # XROrigin3D / WebXRInterface etc. even when running flat, and fail to parse
+        # without them. (No OpenXR runtime: openxr=False above.) Multiview shaders
+        # (gl_ViewIndex doesn't compile under uam) are kept out on deko3d by
+        # RendererCompositorRD::is_xr_enabled() returning false instead.
+        "disable_xr": False,
         # No W^X JIT pages on Horizon.
         "builtin_pcre2_with_jit": False,
         "supported": [],
