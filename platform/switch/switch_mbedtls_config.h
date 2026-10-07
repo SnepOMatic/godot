@@ -29,7 +29,7 @@
 // --- Horizon specifics ---
 
 // No /dev/urandom or getrandom(); entropy comes from the OS csrng via
-// mbedtls_hardware_poll() (see switch_mbedtls_entropy.c).
+// mbedtls_hardware_poll() (core/crypto/crypto_core.cpp -> OS_Switch::get_entropy).
 #define MBEDTLS_NO_PLATFORM_ENTROPY
 #define MBEDTLS_ENTROPY_HARDWARE_ALT
 
