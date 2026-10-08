@@ -125,7 +125,16 @@ Thread::~Thread() {
 				"A Thread object is being destroyed without its completion having been realized.\n"
 				"Please call wait_to_finish() on it to ensure correct cleanup.");
 #endif
+#ifdef HORIZON_ENABLED
+		// libnx doesn't implement pthread_detach(): std::thread::detach() throws
+		// std::system_error, which ends in std::terminate()/abort() (seen when a game
+		// drops its last reference to a running Thread). Hand the still-joinable
+		// std::thread to a leaked heap object instead, so its destructor never runs.
+		// The thread itself keeps running exactly as with detach().
+		new std::thread(std::move(thread));
+#else
 		thread.detach();
+#endif
 	}
 }
 
