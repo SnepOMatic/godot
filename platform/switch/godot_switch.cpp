@@ -38,6 +38,15 @@
 #include "main/main.h"
 #include "os_switch.h"
 
+#include <string.h>
+
+#ifdef DEKO3D_ENABLED
+#include "drivers/deko3d/deko3d_selftest.h"
+#include "drivers/deko3d/rasterizer_deko3d.h"
+#endif
+
+extern bool switch_file_log; // os_switch.cpp
+
 #define FB_WIDTH 1280
 #define FB_HEIGHT 720
 
@@ -113,6 +122,25 @@ int main(int argc, char *argv[]) {
 
 		return 0;
 	}
+
+#ifdef DEKO3D_ENABLED
+	// Bring-up check for the deko3d backend (drivers/deko3d/PLAN.md, milestone 1).
+	for (int i = 1; i < argc; i++) {
+		if (strcmp(argv[i], "--deko3d-selftest") == 0) {
+			const int rc = deko3d_selftest_run();
+			romfsExit();
+			socketExit();
+			return rc;
+		}
+		// Use the deko3d rasterizer instead of GL (read in OS_Switch::initialize).
+		if (strcmp(argv[i], "--deko3d") == 0) {
+			switch_use_deko3d = true;
+		}
+		if (strcmp(argv[i], "--switch-log") == 0) {
+			switch_file_log = true; // sdmc:/godot/godot.log (see OS_Switch::initialize_core).
+		}
+	}
+#endif
 
 	OS_Switch os;
 	os.set_executable_path(argv[0]);

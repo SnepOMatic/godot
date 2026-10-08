@@ -29,3 +29,6 @@
 /**************************************************************************/
 
 #include <alloca.h>
+
+// Horizon mbedTLS tweaks (no NET_C, custom ms_time/timing); see switch_mbedtls_config.h.
+#define GODOT_MBEDTLS_INCLUDE_H "switch_mbedtls_config.h"

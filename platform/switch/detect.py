@@ -42,6 +42,8 @@ def get_opts():
         EnumVariable("debug_symbols", "Add debugging symbols to release builds", "yes", ("yes", "no", "full")),
         BoolVariable("separate_debug_symbols", "Create a separate file containing debugging symbols", False),
         BoolVariable("touch", "Enable touch events", True),
+        # Experimental deko3d rasterizer (drivers/deko3d, see PLAN.md). GL stays the default.
+        BoolVariable("deko3d", "Build the (WIP) deko3d rasterizer + on-device uam shader compiler", False),
     ]
 
 
@@ -62,6 +64,9 @@ def get_flags():
         ("builtin_miniupnpc", False),
         ("builtin_opus", False),
         ("builtin_pcre2", False),
+        ("builtin_pcre2_with_jit", False),  # No W^X JIT pages (sys/mman.h) on Horizon.
+        # UPnP needs if_nametoindex()/if_indextoname(), which libnx doesn't provide.
+        ("module_upnp_enabled", False),
         ("builtin_squish", True),  # Not in portlibs.
         ("builtin_zlib", False),
         ("builtin_zstd", False),
@@ -104,6 +109,12 @@ def configure(env):
         if env["debug_symbols"] == "full":
             env.Prepend(CCFLAGS=["-g2"])
 
+    if env["target"] in ("release_debug", "debug"):
+        # Keep frame pointers so switch_crash_handler.c can produce a backtrace.
+        env.Append(CCFLAGS=["-fno-omit-frame-pointer"])
+
+    if env["target"] == "release":
+        pass
     elif env["target"] == "release_debug":
         if env["optimize"] == "speed":  # optimize for speed (default)
             env.Prepend(CCFLAGS=["-O2", "-ffast-math", "-DDEBUG_ENABLED"])
@@ -204,10 +215,7 @@ def configure(env):
         env["builtin_libogg"] = False  # Needed to link against system libtheora
         env["builtin_libvorbis"] = False  # Needed to link against system libtheora
         env.ParseConfig("aarch64-none-elf-pkg-config theora theoradec --cflags --libs")
-    else:
-        list_of_x86 = ["x86_64", "x86", "i386", "i586"]
-        if any(platform.machine() in s for s in list_of_x86):
-            env["x86_libtheora_opt_gcc"] = True
+    # (No x86 libtheora asm: platform.machine() is the build host, not the aarch64 target.)
 
     if not env["builtin_libvpx"]:
         env.ParseConfig("aarch64-none-elf-pkg-config vpx --cflags --libs")
@@ -258,6 +266,12 @@ def configure(env):
         ]
     )
     env.Append(CPPFLAGS=["-DPTHREAD_NO_RENAME"])
+
+    if env["deko3d"]:
+        env.Append(CPPFLAGS=["-DDEKO3D_ENABLED"])
+        # Debug builds link the validating libdeko3dd; release links libdeko3d.
+        # Prepend: deko3d depends on libnx, so it must precede -lnx on the link line.
+        env.Prepend(LIBS=["deko3dd" if env["target"] == "debug" else "deko3d"])
     env.Append(LIBS=["EGL", "GLESv2", "glapi", "drm_nouveau", "nx"])
 
     # -lglad -lEGL -lglapi -ldrm_nouveau

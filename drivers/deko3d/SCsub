@@ -1,0 +1,112 @@
+#!/usr/bin/env python
+
+import os
+import re
+
+Import("env")
+
+# deko3d rasterizer (Switch only, `deko3d=yes`). See PLAN.md.
+if env["platform"] != "switch" or not env.get("deko3d", False):
+    Return()
+
+# --- uam: on-device GLSL -> DKSH compiler (thirdparty/uam) -------------------
+# The file list is read from uam's own meson.build files so updating the
+# submodule doesn't need edits here. Parser/lexer/IR headers that meson would
+# generate come from thirdparty/uam/generated (drivers/deko3d/uam_generate.sh).
+
+uam_dir = "#thirdparty/uam"
+uam_abs = Dir(uam_dir).abspath
+gen_abs = os.path.join(uam_abs, "generated")
+
+if not os.path.isfile(os.path.join(gen_abs, "glsl", "glsl_parser.cpp")):
+    print("deko3d: thirdparty/uam/generated is missing. Run drivers/deko3d/uam_generate.sh first.")
+    Exit(255)
+
+
+def meson_sources(rel_dir):
+    """Collect files(...) entries from a meson.build, following subdir(...)."""
+    out = []
+    path = os.path.join(uam_abs, rel_dir, "meson.build")
+    if not os.path.isfile(path):
+        return out
+    with open(path) as f:
+        text = f.read()
+    for block in re.findall(r"files\((.*?)\)", text, re.S):
+        for name in re.findall(r"'([^']+)'", block):
+            out.append(os.path.join(rel_dir, name))
+    for sub in re.findall(r"subdir\('([^']+)'\)", text):
+        out += meson_sources(os.path.join(rel_dir, sub))
+    return out
+
+
+uam_sources = [
+    uam_dir + "/" + s.replace(os.sep, "/")
+    for s in meson_sources("")
+    if os.path.basename(s) != "main.cpp"  # uam CLI entry point; we call DekoCompiler directly.
+]
+uam_sources += [
+    uam_dir + "/generated/glsl/glsl_parser.cpp",
+    uam_dir + "/generated/glsl/glsl_lexer.cpp",
+    uam_dir + "/generated/glsl/glcpp/glcpp-parse.c",
+    uam_dir + "/generated/glsl/glcpp/glcpp-lex.c",
+]
+
+env_uam = env.Clone()
+env_uam.disable_warnings()
+# Mesa's constant folding and NaN/Inf handling must not be compiled with -ffast-math.
+# No LTO either: the objects are merged with `ld -r` below, which needs real code.
+env_uam["CCFLAGS"] = [f for f in env_uam["CCFLAGS"] if f not in ("-ffast-math", "-flto")]
+# The GL backend links switch-mesa's libEGL.a, which contains Mesa's GLSL compiler
+# too (same glsl_type, _mesa_glsl_* ... symbols). Compile uam with hidden
+# visibility and localize everything except the deko3d_uam_* API (see below), so
+# the two copies can't clash.
+env_uam.Append(CCFLAGS=["-fno-fast-math", "-fvisibility=hidden"])
+env_uam.Append(CXXFLAGS=["-fvisibility-inlines-hidden"])
+env_uam.Append(CFLAGS=["-std=gnu99"])
+env_uam.Append(
+    CPPDEFINES=[
+        ("PACKAGE_STRING", '\\"uam-godot-switch\\"'),
+        "DESKTOP",
+        "_USE_MATH_DEFINES",
+        "_GNU_SOURCE",
+        "NDEBUG",
+    ]
+)
+env_uam.Prepend(
+    CPPPATH=[
+        uam_dir + "/source",
+        uam_dir + "/mesa-imported",
+        uam_dir + "/mesa-imported/glsl",
+        uam_dir + "/mesa-imported/glsl/glcpp",
+        uam_dir + "/generated",
+        uam_dir + "/generated/glsl",
+        uam_dir + "/generated/glsl/glcpp",
+    ]
+)
+
+uam_objs = []
+env_uam.add_source_files(uam_objs, uam_sources)
+# The Godot-facing wrapper needs uam's headers, so it builds in this env too.
+env_uam.add_source_files(uam_objs, ["deko3d_uam.cpp"])
+
+# Merge uam into one relocatable object and turn every hidden-visibility symbol
+# into a local one. Only deko3d_uam_compile/deko3d_uam_free (explicitly default
+# visibility in deko3d_uam.h) and references to libc/libstdc++ stay global.
+tool_prefix = env["LD"][: -len("ld")] if env["LD"].endswith("ld") else "aarch64-none-elf-"
+uam_combined = env_uam.Command(
+    "deko3d_uam_combined.o",
+    uam_objs,
+    [
+        tool_prefix + "ld -r -o $TARGET $SOURCES",
+        # -R .group: dissolve COMDAT groups. Otherwise the final link still dedupes
+        # e.g. uam's inline vtables (_ZTV9ir_rvalue) against libEGL's same-named
+        # groups by signature, discards ours, and our now-local references dangle.
+        tool_prefix + "objcopy --localize-hidden -R .group $TARGET",
+    ],
+)
+uam_lib = env_uam.add_library("deko3d_uam", uam_combined)
+env.Append(LIBS=[uam_lib])
+
+# --- Godot side ---------------------------------------------------------------
+godot_sources = [f for f in Glob("*.cpp", strings=True) if f != "deko3d_uam.cpp"]
+env.add_source_files(env.drivers_sources, godot_sources)

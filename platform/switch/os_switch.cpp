@@ -34,6 +34,9 @@
 
 #include "drivers/gles2/rasterizer_gles2.h"
 #include "drivers/gles3/rasterizer_gles3.h"
+#ifdef DEKO3D_ENABLED
+#include "drivers/deko3d/rasterizer_deko3d.h"
+#endif
 #include "drivers/unix/dir_access_unix.h"
 #include "drivers/unix/file_access_unix.h"
 #include "drivers/unix/ip_unix.h"
@@ -43,6 +46,7 @@
 #include "servers/audio_server.h"
 #include "servers/visual/visual_server_wrap_mt.h"
 
+#include "core/io/logger.h"
 #include "core/os/keyboard.h"
 
 #include <inttypes.h>
@@ -58,7 +62,47 @@
 #define TRACE(fmt, ...) printf("%s: " fmt "\n", __PRETTY_FUNCTION__, ##__VA_ARGS__)
 #endif
 
+Error OS_Switch::get_entropy(uint8_t *r_buffer, int p_bytes) {
+	randomGet(r_buffer, p_bytes); // libnx CSRNG (spl).
+	return OK;
+}
+
+// Appends every Godot print/error to a file on the SD card, flushed per line so
+// it survives crashes (nxlink output isn't always available). Enabled with
+// --deko3d or --switch-log.
+class SwitchFileLogger : public Logger {
+	FILE *file = nullptr;
+
+public:
+	explicit SwitchFileLogger(const char *p_path) {
+		file = fopen(p_path, "w");
+	}
+	virtual void logv(const char *p_format, va_list p_list, bool p_err) _PRINTF_FORMAT_ATTRIBUTE_2_0 {
+		if (!file || !should_log(p_err)) {
+			return;
+		}
+		vfprintf(file, p_format, p_list);
+		fflush(file);
+	}
+	virtual ~SwitchFileLogger() {
+		if (file) {
+			fclose(file);
+		}
+	}
+};
+
+bool switch_file_log = false;
+
 void OS_Switch::initialize_core() {
+#ifdef DEKO3D_ENABLED
+	if (switch_use_deko3d) {
+		switch_file_log = true;
+	}
+#endif
+	if (switch_file_log) {
+		add_logger(memnew(SwitchFileLogger("sdmc:/godot/godot.log")));
+	}
+
 #if !defined(NO_THREADS)
 	init_thread_posix();
 #endif
@@ -78,11 +122,23 @@ void OS_Switch::initialize_core() {
 
 void OS_Switch::swap_buffers() {
 #if defined(OPENGL_ENABLED)
-	gl_context->swap_buffers();
+	if (gl_context) { // Null on deko3d: it presents in RasterizerDeko3d::end_frame().
+		gl_context->swap_buffers();
+	}
 #endif
 }
 
 Error OS_Switch::initialize(const VideoMode &p_desired, int p_video_driver, int p_audio_driver) {
+	gl_context = NULL;
+#ifdef DEKO3D_ENABLED
+	if (switch_use_deko3d) {
+		// deko3d rasterizer (drivers/deko3d): no EGL/GL context at all.
+		RasterizerDeko3d::make_current();
+		video_driver_index = VIDEO_DRIVER_GLES3; // Closest feature level for scripts/shaders.
+		print_line("Switch: using the deko3d rasterizer.");
+	} else
+#endif
+	{
 #if defined(OPENGL_ENABLED)
 	bool gles3_context = true;
 	if (p_video_driver == VIDEO_DRIVER_GLES2) {
@@ -154,6 +210,7 @@ Error OS_Switch::initialize(const VideoMode &p_desired, int p_video_driver, int 
 
 	gl_context->set_use_vsync(current_videomode.use_vsync);
 #endif
+	}
 
 	visual_server = memnew(VisualServerRaster);
 	if (get_render_thread_mode() != RENDER_THREAD_UNSAFE) {
@@ -196,7 +253,9 @@ void OS_Switch::finalize() {
 	visual_server->finish();
 	memdelete(visual_server);
 	memdelete(power_manager);
-	memdelete(gl_context);
+	if (gl_context) {
+		memdelete(gl_context);
+	}
 }
 
 void OS_Switch::finalize_core() {

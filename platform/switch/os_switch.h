@@ -53,6 +53,7 @@ class OS_Switch : public OS {
 
 protected:
 	virtual void initialize_core();
+	virtual Error get_entropy(uint8_t *r_buffer, int p_bytes); // 3.6.1+: libnx csrng.
 	virtual Error initialize(const VideoMode &p_desired, int p_video_driver, int p_audio_driver);
 
 	virtual void set_main_loop(MainLoop *p_main_loop);

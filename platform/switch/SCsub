@@ -11,6 +11,9 @@ files = [
     "joypad_switch.cpp",
     "audio_driver_switch.cpp",
     "context_gl_switch_egl.cpp",
+    "switch_mbedtls_platform.c",
+    "switch_libc_compat.c",
+    "switch_crash_handler.c",
 ]
 
 prog = env.add_program("#bin/godot", files)
