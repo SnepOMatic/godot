@@ -4,6 +4,227 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [3.6.3] - 2026-08-22
+
+See the [release announcement](https://godotengine.org/article/maintenance-release-godot-3-6-3) for details.
+
+### Changed
+
+#### Export
+
+- iOS: Bump min. version to 15.0, remove 32-bit code, add min. target export option ([GH-122324](https://github.com/godotengine/godot/pull/122324)).
+
+#### Platforms
+
+- Android: Bump default target SDK to 36 ([GH-120883](https://github.com/godotengine/godot/pull/120883)).
+
+#### Network
+
+- mbedtls: Update to 3.6.7 ([GH-121110](https://github.com/godotengine/godot/pull/121110)).
+- mbedTLS: Always use Godot's OS as entropy source ([GH-121894](https://github.com/godotengine/godot/pull/121894)).
+
+#### Thirdparty
+
+- libpng: Update to 1.6.58 ([GH-122506](https://github.com/godotengine/godot/pull/122506)).
+
+### Fixed
+
+#### Audio
+
+- Fix audio crackling issues due to incorrect WASAPI buffer size ([GH-89283](https://github.com/godotengine/godot/pull/89283)).
+- Suppress error when device is invalidated after `IAudioClient::GetBufferSize` ([GH-122467](https://github.com/godotengine/godot/pull/122467)).
+
+#### Buildsystem
+
+- Add proper flags when using external recast ([GH-112029](https://github.com/godotengine/godot/pull/112029)).
+- Ping `master` cache after saving cache ([GH-122267](https://github.com/godotengine/godot/pull/122267)).
+
+#### Core
+
+- Minor BVH correctness fixes ([GH-121501](https://github.com/godotengine/godot/pull/121501)).
+
+#### Export
+
+- Preserve the output from the gradle build command ([GH-120612](https://github.com/godotengine/godot/pull/120612)).
+
+#### GDScript
+
+- Fix missing function signature hint ([GH-68449](https://github.com/godotengine/godot/pull/68449)).
+
+#### Input
+
+- Fix new CI compiler warnings ([GH-120627](https://github.com/godotengine/godot/pull/120627)).
+
+#### Platforms
+
+- Process TTS callback on the main thread to avoid speech-dispatcher deadlock ([GH-110481](https://github.com/godotengine/godot/pull/110481)).
+- Web: Add internal get_entropy() javascript function for web build ([GH-122647](https://github.com/godotengine/godot/pull/122647)).
+- iOS: Fix x86_64 simulator build. ([GH-122639](https://github.com/godotengine/godot/pull/122639)).
+
+#### Rendering
+
+- FTI - Optimize non-interpolated 2D items ([GH-111195](https://github.com/godotengine/godot/pull/111195)).
+- Make physics interpolation compatible with separate-thread rendering ([GH-114211](https://github.com/godotengine/godot/pull/114211)).
+
+
+## [3.6.2] - 2025-10-23
+
+See the [release announcement](https://godotengine.org/article/maintenance-release-godot-3-6-2) for details.
+
+### Changed
+
+#### Network
+
+- mbedTLS: Update to mbedTLS 3.6.4 ([GH-108382](https://github.com/godotengine/godot/pull/108382)).
+- mbedTLS: Update to mbedTLS 3.6.5 ([GH-111845](https://github.com/godotengine/godot/pull/111845)).
+
+#### Porting
+
+- Android: Update to target API 35, NDK r28, 16kb page size ([GH-108433](https://github.com/godotengine/godot/pull/108433)).
+- Android: Address API 35 UI changes ([GH-110255](https://github.com/godotengine/godot/pull/110255)).
+- Android: Set minsdk to 21, workaround `fseeko` error in Opus ([GH-111061](https://github.com/godotengine/godot/pull/111061)).
+- iOS: Switch window creation to UIScene ([GH-111103](https://github.com/godotengine/godot/pull/111103)).
+
+#### Thirdparty
+
+- Enable builds with miniupnpc API 18 ([GH-100389](https://github.com/godotengine/godot/pull/100389)).
+
+### Fixed
+
+#### Buildsystem
+
+- Fix build on macOS 26 by removing AGL framework link ([GH-110898](https://github.com/godotengine/godot/pull/110898)).
+
+#### Editor
+
+- Fix inability to assign script after clearing ([GH-108171](https://github.com/godotengine/godot/pull/108171)).
+- Fix Open Editor Data/Settings Folder menu in self-contained mode ([GH-110414](https://github.com/godotengine/godot/pull/110414)).
+
+#### Export
+
+- Fix order of operations for macOS template check ([GH-108930](https://github.com/godotengine/godot/pull/108930)).
+
+#### GUI
+
+- Fix Line breaking may not work correctly when using color tags with specific font ([GH-109695](https://github.com/godotengine/godot/pull/109695)).
+
+#### Rendering
+
+- Batching: Fix `MultiRect` casting to wrong type ([GH-109111](https://github.com/godotengine/godot/pull/109111)).
+
+
+## [3.6.1] - 2025-06-25
+
+See the [release announcement](https://godotengine.org/article/maintenance-release-godot-3-6-1) for details.
+
+### Added
+
+#### Rendering
+
+- Physics Interpolation - Add editor warning for non-interpolated `PhysicsBody` ([GH-103355](https://github.com/godotengine/godot/pull/103355)).
+
+### Changed
+
+#### 2D
+
+- Make selected tile in `TileSet` more visible through red outline ([GH-105439](https://github.com/godotengine/godot/pull/105439)).
+
+#### Buildsystem
+
+- CI: Update Linux runners to Ubuntu 24.04, but keep 22.04 for Linux builds ([GH-98896](https://github.com/godotengine/godot/pull/98896)).
+- Improve cache handling ([GH-98992](https://github.com/godotengine/godot/pull/98992)).
+
+#### Core
+
+- JavaScript: Don't cache emsdk ([GH-99037](https://github.com/godotengine/godot/pull/99037)).
+
+#### Documentation
+
+- Document Timer autostart in tool scripts ([GH-99048](https://github.com/godotengine/godot/pull/99048)).
+- Document `radial_center_offset` bounds for `TextureProgress` ([GH-99869](https://github.com/godotengine/godot/pull/99869)).
+- Docs: Add description for `BitMap.opaque_to_polygons` method ([GH-102684](https://github.com/godotengine/godot/pull/102684)).
+
+#### GUI
+
+- Improve `TextureProgress.set_radial_initial_angle()` by removing loops ([GH-99434](https://github.com/godotengine/godot/pull/99434)).
+
+#### Thirdparty
+
+- certs: Sync with Mozilla bundle as of Oct 19, 2024 ([GH-98855](https://github.com/godotengine/godot/pull/98855)).
+- Update the `Thirdparty` section of `CHANGELOG.md` ([GH-99692](https://github.com/godotengine/godot/pull/99692)).
+- mbedtls: Update to upstream version 2.28.9 ([GH-100013](https://github.com/godotengine/godot/pull/100013)).
+- mbedTLS: Update to version 2.28.10 ([GH-104580](https://github.com/godotengine/godot/pull/104580)).
+- certs: Sync with upstream as of Apr 8 2025 ([GH-106615](https://github.com/godotengine/godot/pull/106615)).
+
+### Fixed
+
+#### 3D
+
+- Physics Interpolation - fix client interpolation pump ([GH-102184](https://github.com/godotengine/godot/pull/102184)).
+
+#### Audio
+
+- Initialize pa_buffer_attr.maxlength to -1 ([GH-102069](https://github.com/godotengine/godot/pull/102069)).
+- ResourceImporterWAV: Detect if data chunk size is larger than the actual size ([GH-107694](https://github.com/godotengine/godot/pull/107694)).
+
+#### Buildsystem
+
+- Fix VS project generation with SCons 4.8.0+ ([GH-94117](https://github.com/godotengine/godot/pull/94117)).
+- embree: Fix invalid output operators raising errors with GCC 15 ([GH-102023](https://github.com/godotengine/godot/pull/102023)).
+- Windows: Rename `PKEY_Device_FriendlyName` to avoid duplicate symbols with newer MinGW SDKs ([GH-99036](https://github.com/godotengine/godot/pull/99036)).
+
+#### C#
+
+- Mono: Move MonoGCHandle into gdmono namespace ([GH-106578](https://github.com/godotengine/godot/pull/106578)).
+
+#### Core
+
+- `Object::call()` prevent debug lock accessing dangling pointer ([GH-96862](https://github.com/godotengine/godot/pull/96862)).
+- Fix parsing of `4.` in Expression ([GH-96891](https://github.com/godotengine/godot/pull/96891)).
+- Fix error when non-ASCII characters in resource pack path ([GH-98843](https://github.com/godotengine/godot/pull/98843)).
+- Prevent inlining error printing functions ([GH-103621](https://github.com/godotengine/godot/pull/103621)).
+- Cache results for `TranslationServer.compare_locales()` ([GH-98234](https://github.com/godotengine/godot/pull/98234)).
+
+#### Editor
+
+- Cancel tooltips when the mouse leaves the window ([GH-95978](https://github.com/godotengine/godot/pull/95978)).
+
+#### GDScript
+
+- Backport "Cleanup function state connections when destroying instance" for Godot 3 ([GH-97464](https://github.com/godotengine/godot/pull/97464)).
+
+#### GUI
+
+- Fix button click detection when `Tree` is rotated ([GH-98300](https://github.com/godotengine/godot/pull/98300)).
+- Fix `PopupMenu` margin and separation calculations ([GH-98452](https://github.com/godotengine/godot/pull/98452)).
+- Fix `Button` not listing `hover_pressed` stylebox ([GH-98511](https://github.com/godotengine/godot/pull/98511)).
+- Show `TextureProgress` radial center cross only when editing the scene ([GH-99870](https://github.com/godotengine/godot/pull/99870)).
+- Revert changes to `Range::set_value` #65101 ([GH-100459](https://github.com/godotengine/godot/pull/100459)).
+- [3.x, RTL] Track external changes in the custom fonts set by BBCode / `push_font` ([GH-105266](https://github.com/godotengine/godot/pull/105266)).
+- Revert "Fix Button not listing `hover_pressed` stylebox" ([GH-107696](https://github.com/godotengine/godot/pull/107696)).
+
+#### Input
+
+- Fix Xbox Controller on Android ([GH-106021](https://github.com/godotengine/godot/pull/106021)).
+
+#### Physics
+
+- Fix physics platform behaviour regression ([GH-97316](https://github.com/godotengine/godot/pull/97316)).
+
+#### Porting
+
+- Disable Nahimic code injection ([GH-99388](https://github.com/godotengine/godot/pull/99388)).
+
+#### Rendering
+
+- Ameliorate performance regression due to directional shadow `fade_start` ([GH-99536](https://github.com/godotengine/godot/pull/99536)).
+- Hide last DirectionalLight shadow split distance property when using PSSM 3 Splits ([GH-99554](https://github.com/godotengine/godot/pull/99554)).
+
+#### Thirdparty
+
+- Fix unzSeekCurrentFile not resetting total_out_64 ([GH-106872](https://github.com/godotengine/godot/pull/106872)).
+- libwebm: Fix double free in mkvparser ContentEncoding ([GH-107781](https://github.com/godotengine/godot/pull/107781)).
+
 
 ## [3.6] - 2024-09-09
 
@@ -215,13 +436,13 @@ See the [release announcement](https://godotengine.org/article/godot-3-6-finally
 
 - bullet updated to 3.25.
 - Embree updated to version 3.13.5.
-- libpng updated to version 1.6.39.
-- libwebp updated to version 1.2.4.
-- MbedTLS updated to version 2.28.2.
-- miniupnpc updated to version 2.2.3.
-- zlib/minizip updated to version 1.2.13.
-- zstd updated to version 1.5.2.
-- CA root certificates updated to 2022.10 bundle from Mozilla.
+- libpng updated to version 1.6.43.
+- libwebp updated to version 1.3.2.
+- MbedTLS updated to version 2.28.8.
+- miniupnpc updated to version 2.2.7.
+- zlib/minizip updated to version 1.3.1.
+- zstd updated to version 1.5.5.
+- CA root certificates updated to 2024.03 bundle from Mozilla.
 - SDL GameControllerDB updated to 2023-02-27 git snapshot.
 
 #### XR
@@ -2951,13 +3172,16 @@ See the [release announcement](https://godotengine.org/article/maintenance-relea
   - Only WebAssembly is supported now, since all browsers supporting WebGL 2.0 also support WebAssembly.
 
 
-[3.6]: https://downloads.tuxfamily.org/godotengine/3.5/Godot_v3.6-stable_changelog_chrono.txt
-[3.5]: https://downloads.tuxfamily.org/godotengine/3.5/Godot_v3.5-stable_changelog_chrono.txt
-[3.4]: https://downloads.tuxfamily.org/godotengine/3.4/Godot_v3.4-stable_changelog_chrono.txt
-[3.3]: https://downloads.tuxfamily.org/godotengine/3.3/Godot_v3.3-stable_changelog_chrono.txt
-[3.2.3]: https://downloads.tuxfamily.org/godotengine/3.2.3/Godot_v3.2.3-stable_changelog_chrono.txt
-[3.2.2]: https://downloads.tuxfamily.org/godotengine/3.2.2/Godot_v3.2.2-stable_changelog_chrono.txt
-[3.2.1]: https://downloads.tuxfamily.org/godotengine/3.2.1/Godot_v3.2.1-stable_changelog_chrono.txt
-[3.2]: https://downloads.tuxfamily.org/godotengine/3.2/Godot_v3.2-stable_changelog_chrono.txt
-[3.1]: https://downloads.tuxfamily.org/godotengine/3.1/Godot_v3.1-stable_changelog_chrono.txt
-[3.0]: https://downloads.tuxfamily.org/godotengine/3.0/Godot_v3.0-stable_changelog_chrono.txt
+[3.6.3]: https://github.com/godotengine/godot/releases/tag/3.6.3-stable
+[3.6.2]: https://github.com/godotengine/godot/releases/tag/3.6.2-stable
+[3.6.1]: https://github.com/godotengine/godot/releases/tag/3.6.1-stable
+[3.6]: https://github.com/godotengine/godot/releases/tag/3.6-stable
+[3.5]: https://github.com/godotengine/godot/releases/tag/3.5-stable
+[3.4]: https://github.com/godotengine/godot/releases/tag/3.4-stable
+[3.3]: https://github.com/godotengine/godot/releases/tag/3.3-stable
+[3.2.3]: https://github.com/godotengine/godot/releases/tag/3.2.3-stable
+[3.2.2]: https://github.com/godotengine/godot/releases/tag/3.2.2-stable
+[3.2.1]: https://github.com/godotengine/godot/releases/tag/3.2.1-stable
+[3.2]: https://github.com/godotengine/godot/releases/tag/3.2-stable
+[3.1]: https://github.com/godotengine/godot/releases/tag/3.1-stable
+[3.0]: https://github.com/godotengine/godot/releases/tag/3.0-stable
