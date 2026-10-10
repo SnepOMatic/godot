@@ -12,13 +12,14 @@
 
 #include "deko3d_context.h"
 #include "rasterizer_canvas_deko3d.h"
+#include "rasterizer_scene_deko3d.h"
 #include "rasterizer_storage_deko3d.h"
 
 class RasterizerDeko3d : public Rasterizer {
 	Deko3dContext context;
 	RasterizerStorageDeko3d storage;
 	RasterizerCanvasDeko3d canvas;
-	RasterizerSceneDummy scene;
+	RasterizerSceneDeko3d scene;
 
 	double time_total = 0.0;
 	float time_scale = 1.0f;

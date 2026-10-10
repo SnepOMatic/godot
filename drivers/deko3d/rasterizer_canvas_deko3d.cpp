@@ -121,31 +121,15 @@ void RasterizerCanvasDeko3d::ensure_target() {
 	}
 
 	if (shaders_ok) {
-		const DkShader *shaders[2] = { &vertex_shader, &fragment_shader };
-		dkCmdBufBindShaders(cmd, DkStageFlag_GraphicsMask, shaders, 2);
-
 		dk::RasterizerState rs;
 		rs.setCullMode(DkFace_None);
 		dkCmdBufBindRasterizerState(cmd, &rs);
-
-		dk::ColorState cs;
-		cs.setBlendEnable(0, true);
-		dkCmdBufBindColorState(cmd, &cs);
 
 		dk::ColorWriteState cws;
 		// Opaque render targets keep alpha = 1 (like GLES3's glColorMask), so a
 		// viewport texture sampled later isn't see-through.
 		cws.setMask(0, (current_rt && !transparent) ? (DkColorMask_R | DkColorMask_G | DkColorMask_B) : DkColorMask_RGBA);
 		dkCmdBufBindColorWriteState(cmd, &cws);
-
-		dk::BlendState bs;
-		bs.setColorBlendOp(DkBlendOp_Add);
-		bs.setSrcColorBlendFactor(DkBlendFactor_SrcAlpha);
-		bs.setDstColorBlendFactor(DkBlendFactor_InvSrcAlpha);
-		bs.setAlphaBlendOp(DkBlendOp_Add);
-		bs.setSrcAlphaBlendFactor(DkBlendFactor_One);
-		bs.setDstAlphaBlendFactor(DkBlendFactor_InvSrcAlpha);
-		dkCmdBufBindBlendStates(cmd, 0, &bs, 1);
 
 		dk::DepthStencilState ds;
 		ds.setDepthTestEnable(false);
@@ -178,20 +162,198 @@ void RasterizerCanvasDeko3d::ensure_target() {
 		// unless the target is stored bottom-up (GL-style viewport texture).
 		const bool top_is_row0 = !target_flipped;
 		const float ndc_top = (top_is_row0 == (DEKO3D_NDC_POS_Y_IS_ROW0 != 0)) ? 1.0f : -1.0f;
+		proj[0] = 2.0f / target_width;
+		proj[1] = -2.0f * ndc_top / target_height;
+		proj[2] = -1.0f;
+		proj[3] = ndc_top;
 		void *cpu = nullptr;
-		DkGpuAddr ubo = ctx->ring_alloc(UBO_SIZE, DK_UNIFORM_BUF_ALIGNMENT, &cpu);
+		default_ubo = ctx->ring_alloc(UBO_SIZE, DK_UNIFORM_BUF_ALIGNMENT, &cpu);
 		if (cpu) {
-			float *p = (float *)cpu;
-			p[0] = 2.0f / target_width;
-			p[1] = -2.0f * ndc_top / target_height;
-			p[2] = -1.0f;
-			p[3] = ndc_top;
-			dkCmdBufBindUniformBuffer(cmd, DkStage_Vertex, 0, ubo, UBO_SIZE);
+			memcpy(cpu, proj, sizeof(proj));
 		}
 	}
 
-	batch_texture = 0;
 	target_bound = true;
+	pipeline_valid = false;
+	cur_shader = nullptr;
+	cur_material = nullptr;
+	cur_blend = -1;
+	_apply_pipeline(nullptr, nullptr);
+	batch_texture = 0;
+}
+
+/* ---------------------------------------------------------------------- */
+/* Pipelines (default / custom shader), blend modes, back buffer          */
+/* ---------------------------------------------------------------------- */
+
+void RasterizerCanvasDeko3d::_set_blend(int p_mode) {
+	if (p_mode == cur_blend) {
+		return;
+	}
+	cur_blend = p_mode;
+	dk::CmdBuf &cmd = ctx->cmd();
+
+	dk::ColorState cs;
+	cs.setBlendEnable(0, p_mode != Shader::BLEND_DISABLED);
+	dkCmdBufBindColorState(cmd, &cs);
+
+	// Same equations as RasterizerCanvasGLES3.
+	dk::BlendState bs;
+	bs.setColorBlendOp(DkBlendOp_Add);
+	bs.setAlphaBlendOp(DkBlendOp_Add);
+	switch (p_mode) {
+		case Shader::BLEND_ADD:
+			bs.setSrcColorBlendFactor(DkBlendFactor_SrcAlpha);
+			bs.setDstColorBlendFactor(DkBlendFactor_One);
+			bs.setSrcAlphaBlendFactor(DkBlendFactor_SrcAlpha);
+			bs.setDstAlphaBlendFactor(DkBlendFactor_One);
+			break;
+		case Shader::BLEND_SUB:
+			bs.setColorBlendOp(DkBlendOp_RevSub);
+			bs.setAlphaBlendOp(DkBlendOp_RevSub);
+			bs.setSrcColorBlendFactor(DkBlendFactor_SrcAlpha);
+			bs.setDstColorBlendFactor(DkBlendFactor_One);
+			bs.setSrcAlphaBlendFactor(DkBlendFactor_SrcAlpha);
+			bs.setDstAlphaBlendFactor(DkBlendFactor_One);
+			break;
+		case Shader::BLEND_MUL:
+			bs.setSrcColorBlendFactor(DkBlendFactor_DstColor);
+			bs.setDstColorBlendFactor(DkBlendFactor_Zero);
+			bs.setSrcAlphaBlendFactor(DkBlendFactor_DstAlpha);
+			bs.setDstAlphaBlendFactor(DkBlendFactor_Zero);
+			break;
+		case Shader::BLEND_PMALPHA:
+			bs.setSrcColorBlendFactor(DkBlendFactor_One);
+			bs.setDstColorBlendFactor(DkBlendFactor_InvSrcAlpha);
+			bs.setSrcAlphaBlendFactor(DkBlendFactor_One);
+			bs.setDstAlphaBlendFactor(DkBlendFactor_InvSrcAlpha);
+			break;
+		case Shader::BLEND_MIX:
+		default:
+			bs.setSrcColorBlendFactor(DkBlendFactor_SrcAlpha);
+			bs.setDstColorBlendFactor(DkBlendFactor_InvSrcAlpha);
+			bs.setSrcAlphaBlendFactor(DkBlendFactor_One);
+			bs.setDstAlphaBlendFactor(DkBlendFactor_InvSrcAlpha);
+			break;
+	}
+	dkCmdBufBindBlendStates(cmd, 0, &bs, 1);
+}
+
+void RasterizerCanvasDeko3d::_apply_pipeline(Shader *p_shader, Material *p_material) {
+	if (pipeline_valid && p_shader == cur_shader && p_material == cur_material) {
+		return;
+	}
+	flush();
+	if (!target_bound || !shaders_ok) {
+		return;
+	}
+	dk::CmdBuf &cmd = ctx->cmd();
+	cur_shader = p_shader;
+	cur_material = p_material;
+	pipeline_valid = true;
+	batch_texture = 0; // Rebind TEXTURE for the new pipeline.
+
+	if (!p_shader) {
+		const DkShader *shaders[2] = { &vertex_shader, &fragment_shader };
+		dkCmdBufBindShaders(cmd, DkStageFlag_GraphicsMask, shaders, 2);
+		dkCmdBufBindUniformBuffer(cmd, DkStage_Vertex, 0, default_ubo, UBO_SIZE);
+		_set_blend(Shader::BLEND_MIX);
+		return;
+	}
+
+	const DkShader *shaders[2] = { &p_shader->vertex, &p_shader->fragment };
+	dkCmdBufBindShaders(cmd, DkStageFlag_GraphicsMask, shaders, 2);
+	_set_blend(p_shader->blend_mode);
+	ctx->flush_descriptors();
+
+	static const DkStage stages[2] = { DkStage_Vertex, DkStage_Fragment };
+
+	// Material uniforms.
+	if (p_material && p_material->ubo.size()) {
+		const uint32_t size = (p_material->ubo.size() + 15) & ~15u;
+		void *cpu = nullptr;
+		DkGpuAddr addr = ctx->ring_alloc(size, DK_UNIFORM_BUF_ALIGNMENT, &cpu);
+		if (cpu) {
+			memset(cpu, 0, size);
+			memcpy(cpu, p_material->ubo.ptr(), p_material->ubo.size());
+			for (int s = 0; s < 2; s++) {
+				dkCmdBufBindUniformBuffer(cmd, stages[s], DEKO3D_CANVAS_UBO_MATERIAL, addr, size);
+			}
+		}
+	}
+
+	// NORMAL_TEXTURE (flat), SCREEN_TEXTURE (back buffer or white), material samplers.
+	DkResHandle handles[2 + DEKO3D_CANVAS_MAX_MATERIAL_TEXTURES];
+	uint32_t count = 0;
+	RasterizerStorageDeko3d::Texture *flat = storage->get_texture(storage->normal_texture);
+	handles[count++] = dkMakeTextureHandle(flat ? flat->image_slot : 0, ctx->sampler_slot(0));
+	RasterizerStorageDeko3d::Texture *screen = nullptr;
+	if (current_rt && current_rt->backbuffer.is_valid()) {
+		screen = storage->get_texture(current_rt->backbuffer);
+	}
+	if (!screen) {
+		screen = storage->get_texture(storage->white_texture);
+	}
+	handles[count++] = dkMakeTextureHandle(screen ? screen->image_slot : 0, ctx->sampler_slot(Deko3dContext::SAMPLER_FILTER | Deko3dContext::SAMPLER_MIPMAPS));
+	if (p_material) {
+		for (int i = 0; i < p_material->textures.size() && i < DEKO3D_CANVAS_MAX_MATERIAL_TEXTURES; i++) {
+			RasterizerStorageDeko3d::Texture *t = storage->get_texture(p_material->textures[i]);
+			if (!t) {
+				t = storage->get_texture(storage->white_texture);
+			}
+			if (t && t->render_target) {
+				t->render_target->used_in_frame = true;
+			}
+			handles[count++] = dkMakeTextureHandle(t ? t->image_slot : 0, ctx->sampler_slot(t ? storage->texture_sampler_bits(t) : 0));
+		}
+	}
+	for (int s = 0; s < 2; s++) {
+		dkCmdBufBindTextures(cmd, stages[s], DEKO3D_CANVAS_TEX_NORMAL, handles, count);
+	}
+}
+
+void RasterizerCanvasDeko3d::_copy_screen() {
+	screen_copied = true;
+	if (!current_rt || !target_bound) {
+		return; // Drawing straight to the screen: no back buffer (GL behaves the same).
+	}
+	RasterizerStorageDeko3d::Texture *src = storage->texture_owner_dk.getornull(current_rt->texture);
+	RasterizerStorageDeko3d::Texture *bb = storage->render_target_get_backbuffer(current_rt);
+	if (!src || !src->active || !bb) {
+		return;
+	}
+	flush();
+	dk::CmdBuf &cmd = ctx->cmd();
+	dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+
+	// Mip 0: straight copy (same layout as the target, so SCREEN_UV from
+	// gl_FragCoord lines up exactly as in GLES3). Then a linear-filtered chain
+	// for textureLod() blurs.
+	{
+		dk::ImageView sv{ src->image };
+		dk::ImageView dv{ bb->image };
+		DkImageRect r = { 0, 0, 0, (uint32_t)bb->alloc_width, (uint32_t)bb->alloc_height, 1 };
+		dkCmdBufBlitImage(cmd, &sv, &r, &dv, &r, 0, 0);
+	}
+	for (int level = 1; level < bb->mipmaps; level++) {
+		dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+		dk::ImageView sv{ bb->image };
+		sv.setMipLevels(level - 1);
+		dk::ImageView dv{ bb->image };
+		dv.setMipLevels(level);
+		DkImageRect sr = { 0, 0, 0, (uint32_t)MAX(1, bb->alloc_width >> (level - 1)), (uint32_t)MAX(1, bb->alloc_height >> (level - 1)), 1 };
+		DkImageRect dr = { 0, 0, 0, (uint32_t)MAX(1, bb->alloc_width >> level), (uint32_t)MAX(1, bb->alloc_height >> level), 1 };
+		dkCmdBufBlitImage(cmd, &sv, &sr, &dv, &dr, DkBlitFlag_FilterLinear, 0);
+	}
+
+	// Rebind the target and pipeline state from scratch (barrier included).
+	const bool sc_on = scissor_on;
+	const Rect2i sc = scissor;
+	target_bound = false;
+	ensure_target();
+	if (sc_on) {
+		_set_scissor(true, Rect2(sc.position, sc.size));
+	}
 }
 
 /* ---------------------------------------------------------------------- */
@@ -218,6 +380,49 @@ void RasterizerCanvasDeko3d::flush() {
 	}
 	memcpy(cpu, verts.ptr(), bytes);
 	dkCmdBufBindVtxBuffer(cmd, 0, addr, bytes);
+	if (cur_shader) {
+		// Per-draw CanvasItemData for the custom shader.
+		void *ucpu = nullptr;
+		DkGpuAddr uaddr = ctx->ring_alloc(UBO_SIZE, DK_UNIFORM_BUF_ALIGNMENT, &ucpu);
+		if (!ucpu) {
+			verts.clear();
+			return;
+		}
+		Deko3dCanvasItemUBO *u = (Deko3dCanvasItemUBO *)ucpu;
+		memset(u, 0, sizeof(*u));
+		u->projection_matrix[0] = proj[0];
+		u->projection_matrix[5] = proj[1];
+		u->projection_matrix[10] = 1.0f;
+		u->projection_matrix[12] = proj[2];
+		u->projection_matrix[13] = proj[3];
+		u->projection_matrix[15] = 1.0f;
+		const Transform2D *xfs[2] = { &custom_modelview, &custom_extra };
+		float *mats[2] = { u->modelview_matrix, u->extra_matrix };
+		for (int m = 0; m < 2; m++) {
+			const Transform2D &t = *xfs[m];
+			float *o = mats[m];
+			o[0] = t.elements[0][0];
+			o[1] = t.elements[0][1];
+			o[4] = t.elements[1][0];
+			o[5] = t.elements[1][1];
+			o[10] = 1.0f;
+			o[12] = t.elements[2][0];
+			o[13] = t.elements[2][1];
+			o[15] = 1.0f;
+		}
+		u->final_modulate[0] = custom_modulate.r;
+		u->final_modulate[1] = custom_modulate.g;
+		u->final_modulate[2] = custom_modulate.b;
+		u->final_modulate[3] = custom_modulate.a;
+		u->color_texpixel_size[0] = batch_texpixel_size.x;
+		u->color_texpixel_size[1] = batch_texpixel_size.y;
+		u->screen_pixel_size[0] = 1.0f / MAX(1, target_width);
+		u->screen_pixel_size[1] = 1.0f / MAX(1, target_height);
+		u->time = (float)storage->frame_time;
+		dkCmdBufBindUniformBuffer(cmd, DkStage_Vertex, DEKO3D_CANVAS_UBO_ITEM, uaddr, UBO_SIZE);
+		dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, DEKO3D_CANVAS_UBO_ITEM, uaddr, UBO_SIZE);
+		dkCmdBufBindTextures(cmd, DkStage_Vertex, DEKO3D_CANVAS_TEX_COLOR, &batch_texture, 1);
+	}
 	dkCmdBufBindTextures(cmd, DkStage_Fragment, 0, &batch_texture, 1);
 	dkCmdBufDraw(cmd, DkPrimitive_Triangles, verts.size(), 1, 0, 0);
 	verts.clear();
@@ -241,6 +446,7 @@ void RasterizerCanvasDeko3d::_bind_texture(RasterizerStorageDeko3d::Texture *p_t
 	if (h != batch_texture) {
 		flush();
 		batch_texture = h;
+		batch_texpixel_size = Vector2(1.0 / MAX(1, p_tex->width), 1.0 / MAX(1, p_tex->height));
 	}
 }
 
@@ -301,6 +507,7 @@ void RasterizerCanvasDeko3d::_push_line(const Transform2D &p_xf, const Vector2 &
 
 void RasterizerCanvasDeko3d::draw_texture_rect(RasterizerStorageDeko3d::Texture *p_tex, const Rect2 &p_rect, bool p_flip_v) {
 	ensure_target();
+	_apply_pipeline(nullptr, nullptr);
 	_set_scissor(false, Rect2());
 	_bind_texture(p_tex);
 	const Vector2 pos[4] = {
@@ -320,9 +527,40 @@ void RasterizerCanvasDeko3d::draw_texture_rect(RasterizerStorageDeko3d::Texture 
 /* Items                                                                  */
 /* ---------------------------------------------------------------------- */
 
-void RasterizerCanvasDeko3d::_render_item(Item *p_item, const Color &p_modulate) {
+void RasterizerCanvasDeko3d::_render_item(Item *p_item, const Color &p_item_modulate) {
 	const Transform2D item_xf = p_item->final_transform;
+
+	// Material: the item's own, or its parent's with use_parent_material.
+	Item *material_owner = p_item->material_owner ? p_item->material_owner : p_item;
+	Material *material = nullptr;
+	Shader *shader = nullptr;
+	if (material_owner->material.is_valid()) {
+		shader = storage->material_get_canvas_shader(material_owner->material, &material);
+	}
+	if (shader && shader->light_mode == Shader::LIGHT_ONLY) {
+		return; // Only visible under 2D lights, which aren't implemented yet.
+	}
+
+	// Back buffer: BackBufferCopy nodes, or the first SCREEN_TEXTURE user per canvas.
+	if (p_item->copy_back_buffer || (shader && shader->uses_screen_texture && !screen_copied)) {
+		_copy_screen();
+	}
+	_apply_pipeline(shader, material);
+
+	// Default shader: vertices are transformed and modulated on the CPU (batches
+	// across items). Custom shader: they stay item-local so VERTEX/WORLD_MATRIX/
+	// MODULATE mean what they do in GLES3; the matrices go in the per-draw UBO.
 	Transform2D xf = item_xf;
+	Color p_modulate = p_item_modulate;
+	if (shader) {
+		flush(); // The previous item's vertices use the previous item's matrices.
+		xf = Transform2D();
+		p_modulate = Color(1, 1, 1, 1);
+		custom_modelview = item_xf;
+		custom_extra = Transform2D();
+		custom_modulate = p_item_modulate;
+	}
+
 	Item *clip = p_item->final_clip_owner;
 	_set_scissor(clip != nullptr, clip ? clip->final_clip_rect : Rect2());
 
@@ -560,7 +798,12 @@ void RasterizerCanvasDeko3d::_render_item(Item *p_item, const Color &p_modulate)
 
 			case Item::Command::TYPE_TRANSFORM: {
 				Item::CommandTransform *t = static_cast<Item::CommandTransform *>(c);
-				xf = item_xf * t->xform;
+				if (shader) {
+					flush(); // EXTRA_MATRIX changes: new per-draw UBO.
+					custom_extra = t->xform;
+				} else {
+					xf = item_xf * t->xform;
+				}
 			} break;
 
 			case Item::Command::TYPE_CLIP_IGNORE: {
@@ -583,6 +826,7 @@ void RasterizerCanvasDeko3d::_render_item(Item *p_item, const Color &p_modulate)
 
 void RasterizerCanvasDeko3d::canvas_begin() {
 	ensure_target();
+	screen_copied = false; // As GLES3's reset_canvas: one SCREEN_TEXTURE copy per canvas.
 }
 
 void RasterizerCanvasDeko3d::canvas_end() {

@@ -91,3 +91,29 @@ Known uam caveat from the Godot 4 port: partial texture fetch register clobber
 4. **3D**: scene/storage 3D subset (port of the GLES3 3D path) — later.
 5. Release hygiene: diagnostics behind `DEBUG_ENABLED`, perf (barriers, ring
    sizing), compressed textures.
+
+## 3D status (stage 3)
+
+Done (untested on hardware until the first device run):
+
+* Storage: meshes (all GLES3 vertex formats, split streams), multimesh,
+  immediate, skeletons, lights, sky, lightmap capture energy, render-target
+  depth (Z24S8, on demand). `rasterizer_storage_deko3d_mesh.cpp`,
+  `rasterizer_storage_deko3d_light.cpp`.
+* Spatial shaders: ShaderCompilerGLES3 output in a trimmed `scene.glsl` port
+  (`deko3d_scene_glsl.h`); one uam program per vertex-format variant
+  (`SCENE_VARIANT_*`), SD-cached like canvas shaders.
+* Renderer (`rasterizer_scene_deko3d.cpp`): one forward pass into the
+  viewport target: clear/colour/sky background, opaque list, transparent list
+  (back to front), SCREEN_TEXTURE via the canvas back-buffer copy. Directional
+  (4) + omni/spot (8 per object) lights, ambient (sky average for sky
+  contribution), fog, tonemap + sRGB + adjustments per fragment, 2D lightmaps.
+  GL clip space is adapted in the vertex shader (Y sign per target, z remap).
+
+Not yet: shadow maps, blend shapes, reflection probes, GI probes, layered
+lightmaps (only layer 0), DEPTH_TEXTURE, GPU particles, glow/DOF/SSAO/SSR,
+cubemap/3D/array sampler uniforms (such shaders fall back to the default
+material), MeshInstance2D/MultiMeshInstance2D in the canvas.
+
+If meshes render inside out on hardware, flip DEKO3D_SCENE_SWAP_FRONT_FACE in
+rasterizer_scene_deko3d.cpp.

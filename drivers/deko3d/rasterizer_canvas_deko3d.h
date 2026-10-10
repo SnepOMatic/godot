@@ -40,6 +40,26 @@ public:
 	Deko3dAlloc vertex_code;
 	Deko3dAlloc fragment_code;
 
+	// --- Pipeline state (default shader, or a material's custom shader) ---
+	typedef RasterizerStorageDeko3d::Shader Shader;
+	typedef RasterizerStorageDeko3d::Material Material;
+	float proj[4] = { 1, 1, 0, 0 }; // canvas pixels -> clip: ndc = pos * proj.xy + proj.zw
+	DkGpuAddr default_ubo = 0;
+	bool pipeline_valid = false; // Forces a rebind after a target (re)bind.
+	Shader *cur_shader = nullptr; // nullptr = default canvas shader.
+	Material *cur_material = nullptr;
+	int cur_blend = -1;
+	// Custom-shader per-draw state (vertices stay in item-local space).
+	Transform2D custom_modelview;
+	Transform2D custom_extra;
+	Color custom_modulate;
+	Vector2 batch_texpixel_size = Vector2(1, 1);
+	bool screen_copied = false;
+
+	void _apply_pipeline(Shader *p_shader, Material *p_material);
+	void _set_blend(int p_mode);
+	void _copy_screen(); // Back buffer for SCREEN_TEXTURE / BackBufferCopy.
+
 	// --- Batch ---
 	LocalVector<Vertex> verts;
 	DkResHandle batch_texture = 0;

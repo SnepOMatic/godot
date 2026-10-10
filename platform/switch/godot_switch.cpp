@@ -31,6 +31,7 @@
 #include "switch_wrapper.h"
 #include <limits.h>
 #include <locale.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
 #include <zlib.h>
@@ -46,6 +47,7 @@
 #endif
 
 extern bool switch_file_log; // os_switch.cpp
+extern const char *switch_log_path; // os_switch.cpp
 
 #define FB_WIDTH 1280
 #define FB_HEIGHT 720
@@ -123,24 +125,70 @@ int main(int argc, char *argv[]) {
 		return 0;
 	}
 
-#ifdef DEKO3D_ENABLED
-	// Bring-up check for the deko3d backend (drivers/deko3d/PLAN.md, milestone 1).
+	// Command line, matching the Godot 4 Switch port (run_game.sh etc.):
+	//   --rendering-driver deko3d|opengl3|gles3|gles2   (also --rendering-driver=X)
+	//   --rendering-method <any>                         (accepted, ignored: Godot 3 has one 2D/3D path per driver)
+	//   --log-file <path>                                (all Godot output to a file, flushed per line)
+	//   --switch-dksh <path> / --switch-dksh=<path>      (accepted, ignored: Godot 3 compiles shaders on device)
+	// plus Godot-3-only extras: --deko3d (= --rendering-driver deko3d), --switch-log,
+	// --deko3d-selftest. These are consumed here; everything else goes to Main.
+	char **main_argv = (char **)malloc(sizeof(char *) * (argc + 2));
+	int main_argc = 0;
+	main_argv[main_argc++] = argv[0];
 	for (int i = 1; i < argc; i++) {
-		if (strcmp(argv[i], "--deko3d-selftest") == 0) {
+		const char *a = argv[i];
+		const char *value = nullptr;
+		bool consumed = true;
+		if (strncmp(a, "--rendering-driver=", 19) == 0) {
+			value = a + 19;
+		} else if (strcmp(a, "--rendering-driver") == 0 && i + 1 < argc) {
+			value = argv[++i];
+		}
+		if (value) {
+			if (strcmp(value, "deko3d") == 0) {
+#ifdef DEKO3D_ENABLED
+				switch_use_deko3d = true;
+#else
+				printf("Switch: this build has no deko3d renderer (build with deko3d=yes); using GL.\n");
+#endif
+			} else if (strcmp(value, "gles2") == 0 || strcmp(value, "GLES2") == 0) {
+				main_argv[main_argc++] = (char *)"--video-driver";
+				main_argv[main_argc++] = (char *)"GLES2";
+			} else {
+				// opengl3 / gles3 / anything else: the GLES3 renderer (the default).
+				main_argv[main_argc++] = (char *)"--video-driver";
+				main_argv[main_argc++] = (char *)"GLES3";
+			}
+			continue;
+		}
+		if (strcmp(a, "--rendering-method") == 0 && i + 1 < argc) {
+			i++;
+		} else if (strncmp(a, "--rendering-method=", 19) == 0) {
+		} else if (strcmp(a, "--log-file") == 0 && i + 1 < argc) {
+			switch_file_log = true;
+			switch_log_path = argv[++i];
+		} else if (strcmp(a, "--switch-dksh") == 0 && i + 1 < argc) {
+			i++;
+		} else if (strncmp(a, "--switch-dksh=", 14) == 0) {
+		} else if (strcmp(a, "--switch-log") == 0) {
+			switch_file_log = true;
+#ifdef DEKO3D_ENABLED
+		} else if (strcmp(a, "--deko3d") == 0) {
+			switch_use_deko3d = true;
+		} else if (strcmp(a, "--deko3d-selftest") == 0) {
 			const int rc = deko3d_selftest_run();
 			romfsExit();
 			socketExit();
 			return rc;
+#endif
+		} else {
+			consumed = false;
 		}
-		// Use the deko3d rasterizer instead of GL (read in OS_Switch::initialize).
-		if (strcmp(argv[i], "--deko3d") == 0) {
-			switch_use_deko3d = true;
-		}
-		if (strcmp(argv[i], "--switch-log") == 0) {
-			switch_file_log = true; // sdmc:/godot/godot.log (see OS_Switch::initialize_core).
+		if (!consumed) {
+			main_argv[main_argc++] = argv[i];
 		}
 	}
-#endif
+	main_argv[main_argc] = nullptr;
 
 	OS_Switch os;
 	os.set_executable_path(argv[0]);
@@ -148,7 +196,7 @@ int main(int argc, char *argv[]) {
 	char *cwd = (char *)malloc(PATH_MAX);
 	getcwd(cwd, PATH_MAX);
 
-	Error err = Main::setup(argv[0], argc - 1, &argv[1]);
+	Error err = Main::setup(main_argv[0], main_argc - 1, &main_argv[1]);
 	if (err != OK) {
 		free(cwd);
 

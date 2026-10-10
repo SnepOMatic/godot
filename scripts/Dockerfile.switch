@@ -1,0 +1,14 @@
+# Build environment for the Godot 3.6 Switch port (same base as the Godot 4
+# port's image). Bakes in scons, the switch-mesa GL stack, and bison/flex/mako
+# for generating uam's parser sources (drivers/deko3d/uam_generate.sh).
+FROM devkitpro/devkita64:latest
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends scons bison flex python3-mako \
+    && rm -rf /var/lib/apt/lists/*
+
+# GL stack for the GLES3/GLES2 renderers (platform/switch/detect.py links
+# EGL, GLESv2, glapi, drm_nouveau).
+RUN dkp-pacman -Sy --noconfirm switch-mesa switch-libdrm_nouveau
+
+WORKDIR /godot

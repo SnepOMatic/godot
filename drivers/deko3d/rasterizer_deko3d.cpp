@@ -7,6 +7,7 @@
 #include "rasterizer_deko3d.h"
 
 #include "core/os/os.h"
+#include "core/project_settings.h"
 #include "core/print_string.h"
 #include "core/variant.h"
 
@@ -26,12 +27,17 @@ void RasterizerDeko3d::initialize() {
 	ERR_FAIL_COND_MSG(err != OK, "deko3d: device initialization failed.");
 	storage.initialize(&context);
 	canvas.initialize(&storage, &context);
+	scene.initialize(&storage, &context, &canvas);
 	initialized = true;
 }
 
 void RasterizerDeko3d::begin_frame(double frame_step) {
 	ERR_FAIL_COND(!initialized);
 	time_total += frame_step * time_scale;
+	// Same rollover as GLES3 (keeps TIME precise in shaders).
+	double time_roll_over = GLOBAL_GET("rendering/limits/time/time_rollover_secs");
+	time_total = Math::fmod(time_total, time_roll_over);
+	storage.frame_time = time_total;
 	context.begin_frame();
 	canvas.set_target(nullptr);
 }
@@ -50,6 +56,7 @@ void RasterizerDeko3d::restore_render_target(bool p_3d_was_drawn) {
 }
 
 void RasterizerDeko3d::clear_render_target(const Color &p_color) {
+	storage.frame_clear_color = p_color; // The 3D background uses it (ENV_BG_CLEAR_COLOR).
 	canvas.request_clear(p_color);
 }
 
@@ -122,6 +129,7 @@ void RasterizerDeko3d::finalize() {
 	if (!initialized) {
 		return;
 	}
+	scene.finalize();
 	canvas.finalize();
 	storage.finalize();
 	context.finalize();

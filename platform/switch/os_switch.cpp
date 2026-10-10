@@ -69,7 +69,7 @@ Error OS_Switch::get_entropy(uint8_t *r_buffer, int p_bytes) {
 
 // Appends every Godot print/error to a file on the SD card, flushed per line so
 // it survives crashes (nxlink output isn't always available). Enabled with
-// --deko3d or --switch-log.
+// --log-file <path>, --deko3d or --switch-log.
 class SwitchFileLogger : public Logger {
 	FILE *file = nullptr;
 
@@ -92,6 +92,7 @@ public:
 };
 
 bool switch_file_log = false;
+const char *switch_log_path = "sdmc:/godot/godot.log"; // --log-file <path>
 
 void OS_Switch::initialize_core() {
 #ifdef DEKO3D_ENABLED
@@ -100,7 +101,7 @@ void OS_Switch::initialize_core() {
 	}
 #endif
 	if (switch_file_log) {
-		add_logger(memnew(SwitchFileLogger("sdmc:/godot/godot.log")));
+		add_logger(memnew(SwitchFileLogger(switch_log_path)));
 	}
 
 #if !defined(NO_THREADS)

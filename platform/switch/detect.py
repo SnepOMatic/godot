@@ -48,28 +48,32 @@ def get_opts():
 
 
 def get_flags():
+    # Thirdparty libraries are built from Godot's bundled copies, like the Godot 4
+    # Switch port: the devkitPro portlibs for most of them aren't installed in the
+    # build container (scripts/Dockerfile.switch), and the bundled versions are the
+    # ones 3.6.3 is tested with. Override any of these on the command line.
     return [
         ("tools", False),
-        ("builtin_bullet", True),  # Godot likes to depend on really new versions of bullet.
-        ("builtin_enet", True),  # Not in portlibs.
-        ("builtin_freetype", False),
-        ("builtin_libogg", False),
-        ("builtin_libpng", False),
-        ("builtin_libtheora", False),
-        ("builtin_libvorbis", False),
-        ("builtin_libvpx", False),
-        ("builtin_libwebp", False),
-        ("builtin_wslay", False),
-        ("builtin_mbedtls", False),
-        ("builtin_miniupnpc", False),
-        ("builtin_opus", False),
-        ("builtin_pcre2", False),
+        ("builtin_bullet", True),
+        ("builtin_enet", True),
+        ("builtin_freetype", True),
+        ("builtin_libogg", True),
+        ("builtin_libpng", True),
+        ("builtin_libtheora", True),
+        ("builtin_libvorbis", True),
+        ("builtin_libvpx", True),
+        ("builtin_libwebp", True),
+        ("builtin_wslay", True),
+        ("builtin_mbedtls", True),
+        ("builtin_miniupnpc", True),
+        ("builtin_opus", True),
+        ("builtin_pcre2", True),
         ("builtin_pcre2_with_jit", False),  # No W^X JIT pages (sys/mman.h) on Horizon.
         # UPnP needs if_nametoindex()/if_indextoname(), which libnx doesn't provide.
         ("module_upnp_enabled", False),
-        ("builtin_squish", True),  # Not in portlibs.
-        ("builtin_zlib", False),
-        ("builtin_zstd", False),
+        ("builtin_squish", True),
+        ("builtin_zlib", True),
+        ("builtin_zstd", True),
     ]
 
 
@@ -95,6 +99,9 @@ def configure(env):
 
     env.Append(LIBPATH=["{}/portlibs/switch/lib".format(dkp), "{}/libnx/lib".format(dkp)])
     env.Prepend(LINKFLAGS=arch + ["-specs={}/libnx/switch.specs".format(dkp)])
+    # Spread threads over the three application cores + 2 MB stacks
+    # (platform/switch/switch_thread_wrap.c).
+    env.Append(LINKFLAGS=["-Wl,--wrap=pthread_create"])
 
     if env["target"] == "release":
         # -O3 -ffast-math is identical to -Ofast. We need to split it out so we can selectively disable

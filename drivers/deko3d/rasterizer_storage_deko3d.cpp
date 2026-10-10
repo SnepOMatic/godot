@@ -60,7 +60,24 @@ void RasterizerStorageDeko3d::_texture_free_gpu(Texture *p_tex) {
 		ctx->image_slot_free_deferred(p_tex->image_slot);
 		p_tex->image_slot = UINT32_MAX;
 	}
+	if (p_tex->image_slot_srgb != UINT32_MAX) {
+		ctx->image_slot_free_deferred(p_tex->image_slot_srgb);
+		p_tex->image_slot_srgb = UINT32_MAX;
+	}
 	p_tex->active = false;
+}
+
+uint32_t RasterizerStorageDeko3d::texture_get_srgb_slot(Texture *p_tex) {
+	if (!p_tex || !p_tex->active) {
+		return 0;
+	}
+	if (p_tex->image_slot_srgb == UINT32_MAX) {
+		p_tex->image_slot_srgb = ctx->image_slot_alloc();
+		dk::ImageView view{ p_tex->image };
+		view.format = DkImageFormat_RGBA8_Unorm_sRGB; // Same bits, decoded to linear on sampling.
+		ctx->write_image_descriptor(p_tex->image_slot_srgb, view);
+	}
+	return p_tex->image_slot_srgb;
 }
 
 void RasterizerStorageDeko3d::_texture_alloc_gpu(Texture *p_tex, int p_width, int p_height, int p_mipmaps, bool p_render_target) {
@@ -305,6 +322,7 @@ void RasterizerStorageDeko3d::_render_target_allocate(RenderTarget *p_rt) {
 	ERR_FAIL_COND(!t);
 	if (p_rt->width <= 0 || p_rt->height <= 0) {
 		_texture_free_gpu(t);
+		_render_target_free_depth(p_rt);
 		return;
 	}
 	if (t->active && t->alloc_width == p_rt->width && t->alloc_height == p_rt->height) {
@@ -313,6 +331,25 @@ void RasterizerStorageDeko3d::_render_target_allocate(RenderTarget *p_rt) {
 	_texture_alloc_gpu(t, p_rt->width, p_rt->height, 1, true);
 	t->width = p_rt->width;
 	t->height = p_rt->height;
+}
+
+RasterizerStorageDeko3d::Texture *RasterizerStorageDeko3d::render_target_get_backbuffer(RenderTarget *p_rt) {
+	if (p_rt->width <= 0 || p_rt->height <= 0) {
+		return nullptr;
+	}
+	if (!p_rt->backbuffer.is_valid()) {
+		Texture *bb = memnew(Texture);
+		bb->flags = VS::TEXTURE_FLAG_FILTER | VS::TEXTURE_FLAG_MIPMAPS;
+		p_rt->backbuffer = texture_owner_dk.make_rid(bb);
+	}
+	Texture *bb = texture_owner_dk.getornull(p_rt->backbuffer);
+	if (!bb->active || bb->alloc_width != p_rt->width || bb->alloc_height != p_rt->height) {
+		// Render-target flags give it Usage2DEngine, needed for the blit chain.
+		_texture_alloc_gpu(bb, p_rt->width, p_rt->height, _mip_count(p_rt->width, p_rt->height), true);
+		bb->width = p_rt->width;
+		bb->height = p_rt->height;
+	}
+	return bb;
 }
 
 RID RasterizerStorageDeko3d::render_target_create() {
@@ -373,11 +410,15 @@ void RasterizerStorageDeko3d::render_target_clear_used(RID p_render_target) {
 bool RasterizerStorageDeko3d::free(RID p_rid) {
 	if (render_target_owner.owns(p_rid)) {
 		RenderTarget *rt = render_target_owner.getornull(p_rid);
-		Texture *t = texture_owner_dk.getornull(rt->texture);
-		if (t) {
-			_texture_free_gpu(t);
-			texture_owner_dk.free(rt->texture);
-			memdelete(t);
+		_render_target_free_depth(rt);
+		RID owned[2] = { rt->texture, rt->backbuffer };
+		for (int i = 0; i < 2; i++) {
+			Texture *t = texture_owner_dk.getornull(owned[i]);
+			if (t) {
+				_texture_free_gpu(t);
+				texture_owner_dk.free(owned[i]);
+				memdelete(t);
+			}
 		}
 		render_target_owner.free(p_rid);
 		memdelete(rt);
@@ -389,6 +430,26 @@ bool RasterizerStorageDeko3d::free(RID p_rid) {
 		_texture_free_gpu(t);
 		texture_owner_dk.free(p_rid);
 		memdelete(t);
+		return true;
+	}
+	if (shader_owner_dk.owns(p_rid)) {
+		Shader *shader = shader_owner_dk.getornull(p_rid);
+		if (shader->program_state == Shader::PROGRAM_OK) {
+			ctx->free_deferred(shader->vertex_code);
+			ctx->free_deferred(shader->fragment_code);
+		}
+		_free_shader_programs(shader);
+		shader_owner_dk.free(p_rid);
+		memdelete(shader);
+		return true;
+	}
+	if (material_owner_dk.owns(p_rid)) {
+		Material *material = material_owner_dk.getornull(p_rid);
+		material_owner_dk.free(p_rid);
+		memdelete(material);
+		return true;
+	}
+	if (_free_geometry(p_rid)) {
 		return true;
 	}
 	return RasterizerStorageDummy::free(p_rid);
@@ -403,20 +464,45 @@ bool RasterizerStorageDeko3d::has_os_feature(const String &p_feature) const {
 void RasterizerStorageDeko3d::initialize(Deko3dContext *p_ctx) {
 	ctx = p_ctx;
 
-	// 1x1 white texture for untextured draws.
-	white_texture = texture_create();
-	Ref<Image> white;
-	white.instance();
-	white->create(4, 4, false, Image::FORMAT_RGBA8);
-	white->fill(Color(1, 1, 1, 1));
-	texture_allocate(white_texture, 4, 4, 0, Image::FORMAT_RGBA8, VS::TEXTURE_TYPE_2D, 0);
-	texture_set_data(white_texture, white);
+	// Small solid textures: untextured draws and shader sampler defaults.
+	struct {
+		RID *rid;
+		Color color;
+	} solids[3] = {
+		{ &white_texture, Color(1, 1, 1, 1) },
+		{ &black_texture, Color(0, 0, 0, 0) },
+		{ &normal_texture, Color(0.5, 0.5, 1.0, 1.0) },
+	};
+	for (int i = 0; i < 3; i++) {
+		*solids[i].rid = texture_create();
+		Ref<Image> img;
+		img.instance();
+		img->create(4, 4, false, Image::FORMAT_RGBA8);
+		img->fill(solids[i].color);
+		texture_allocate(*solids[i].rid, 4, 4, 0, Image::FORMAT_RGBA8, VS::TEXTURE_TYPE_2D, VS::TEXTURE_FLAG_REPEAT);
+		texture_set_data(*solids[i].rid, img);
+	}
+
+	// Fallback for geometry without a (usable) material, like GLES3's default_material.
+	default_spatial_shader = shader_create();
+	shader_set_code(default_spatial_shader, "shader_type spatial;\n");
+	default_spatial_material = material_create();
+	material_set_shader(default_spatial_material, default_spatial_shader);
 }
 
 void RasterizerStorageDeko3d::finalize() {
-	if (white_texture.is_valid()) {
-		free(white_texture);
-		white_texture = RID();
+	if (default_spatial_material.is_valid()) {
+		free(default_spatial_material);
+		free(default_spatial_shader);
+		default_spatial_material = RID();
+		default_spatial_shader = RID();
+	}
+	RID *solids[3] = { &white_texture, &black_texture, &normal_texture };
+	for (int i = 0; i < 3; i++) {
+		if (solids[i]->is_valid()) {
+			free(*solids[i]);
+			*solids[i] = RID();
+		}
 	}
 }
 
