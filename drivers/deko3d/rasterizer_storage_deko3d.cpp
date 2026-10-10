@@ -482,12 +482,19 @@ void RasterizerStorageDeko3d::initialize(Deko3dContext *p_ctx) {
 		texture_allocate(*solids[i].rid, 4, 4, 0, Image::FORMAT_RGBA8, VS::TEXTURE_TYPE_2D, VS::TEXTURE_FLAG_REPEAT);
 		texture_set_data(*solids[i].rid, img);
 	}
+}
 
-	// Fallback for geometry without a (usable) material, like GLES3's default_material.
-	default_spatial_shader = shader_create();
-	shader_set_code(default_spatial_shader, "shader_type spatial;\n");
-	default_spatial_material = material_create();
-	material_set_shader(default_spatial_material, default_spatial_shader);
+RID RasterizerStorageDeko3d::get_default_spatial_material() {
+	// Fallback for geometry without a (usable) material, like GLES3's
+	// default_material. Created on first use: the rasterizer initializes before
+	// VisualServer creates ShaderTypes, which the shader compiler needs.
+	if (!default_spatial_material.is_valid()) {
+		default_spatial_shader = shader_create();
+		shader_set_code(default_spatial_shader, "shader_type spatial;\n");
+		default_spatial_material = material_create();
+		material_set_shader(default_spatial_material, default_spatial_shader);
+	}
+	return default_spatial_material;
 }
 
 void RasterizerStorageDeko3d::finalize() {

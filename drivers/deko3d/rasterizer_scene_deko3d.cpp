@@ -201,7 +201,7 @@ void RasterizerSceneDeko3d::_add_geometry(RasterizerStorageDeko3d::Geometry *p_g
 	Material *m = nullptr;
 	Shader *s = storage->material_get_spatial_shader(p_material_src, &m);
 	if (!s) {
-		s = storage->material_get_spatial_shader(storage->default_spatial_material, &m);
+		s = storage->material_get_spatial_shader(storage->get_default_spatial_material(), &m);
 	}
 	if (!s) {
 		return;
@@ -967,7 +967,7 @@ void RasterizerSceneDeko3d::_render_element(const Element &p_e, bool p_alpha_pas
 	Material *material = p_e.material;
 	RasterizerStorageDeko3d::Shader::Program *prog = storage->shader_get_spatial_program(shader, variant);
 	if (!prog) {
-		shader = storage->material_get_spatial_shader(storage->default_spatial_material, &material);
+		shader = storage->material_get_spatial_shader(storage->get_default_spatial_material(), &material);
 		prog = shader ? storage->shader_get_spatial_program(shader, variant) : nullptr;
 		if (!prog) {
 			return;

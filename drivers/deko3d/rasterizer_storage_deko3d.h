@@ -311,6 +311,7 @@ public:
 	Shader *material_get_spatial_shader(RID p_material, Material **r_material);
 	RID default_spatial_shader;
 	RID default_spatial_material;
+	RID get_default_spatial_material(); // Created on first use.
 
 	// sRGB-decoding image descriptor for a texture (see Texture::image_slot_srgb).
 	uint32_t texture_get_srgb_slot(Texture *p_tex);
