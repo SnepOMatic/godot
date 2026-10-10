@@ -53,6 +53,31 @@ class RenderingContextDriverDeko3d;
 // return conservative defaults. See README.md for the porting plan and the
 // entry-point -> deko3d mapping.
 
+// Driver diagnostics (logging, GPU address registry, use-after-free guard, frame
+// summaries, the '++ deko3d-skip/overlay' test switches). Compiled into debug
+// templates (DEBUG_ENABLED) only; release templates get none of it. Force it off
+// in a debug build with -DDEKO3D_NO_DIAG.
+#if defined(DEBUG_ENABLED) && !defined(DEKO3D_NO_DIAG)
+#define DEKO3D_DIAG 1
+#endif
+
+#ifdef DEKO3D_DIAG
+#define DK_DIAG_LOG(...) print_line(__VA_ARGS__)
+#define DK_RECORD_ALLOC(m_addr, m_size, m_what) deko3d_record_alloc(m_addr, m_size, m_what)
+#define DK_RECORD_FREE(m_addr, m_present) deko3d_record_free(m_addr, m_present)
+// Evaluates the context string only when the object is NOT live.
+#define DK_LIVE_OK(m_obj, m_what, m_ctx) (_live_has(m_obj) || _live_report(m_obj, m_what, m_ctx))
+#define DK_LIVE_ADD(m_obj) _live_add(m_obj)
+#define DK_LIVE_REMOVE(m_obj) _live_remove(m_obj)
+#else
+#define DK_DIAG_LOG(...) ((void)0)
+#define DK_RECORD_ALLOC(m_addr, m_size, m_what) ((void)0)
+#define DK_RECORD_FREE(m_addr, m_present) ((void)0)
+#define DK_LIVE_OK(m_obj, m_what, m_ctx) (true)
+#define DK_LIVE_ADD(m_obj) ((void)0)
+#define DK_LIVE_REMOVE(m_obj) ((void)0)
+#endif
+
 // GPU address registry (fault diagnosis): every driver allocation is recorded with a
 // description; deko3d page-fault reports are looked up here and the matching live or
 // recently freed resources are written to the error log.
@@ -307,7 +332,8 @@ private:
 	Mutex dbg_live_mutex;
 	void _live_add(const void *p_obj);
 	void _live_remove(const void *p_obj);
-	bool _live_check(const void *p_obj, const char *p_what, const String &p_ctx);
+	bool _live_has(const void *p_obj);
+	bool _live_report(const void *p_obj, const char *p_what, const String &p_ctx); // Logs; returns false.
 	void _defer_slot_release(bool p_is_image, uint32_t p_slot);
 	uint32_t _texture_image_slot(TextureInfo *p_tex);
 	uint32_t _sampler_slot(SamplerInfo *p_smp);

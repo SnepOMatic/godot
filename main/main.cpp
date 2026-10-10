@@ -2419,7 +2419,13 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 		CoreGlobals::print_line_enabled = false;
 	}
 
+#ifdef HORIZON_ENABLED
+	// Switch: always flush the log per line. A hang or a HOME-button close kills the
+	// process without flushing, which otherwise loses the whole log (or leaves it empty).
+	Logger::set_flush_stdout_on_print(true);
+#else
 	Logger::set_flush_stdout_on_print(GLOBAL_GET("application/run/flush_stdout_on_print"));
+#endif
 
 	// Rendering drivers configuration.
 

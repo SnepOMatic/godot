@@ -21,9 +21,97 @@ env_deko3d = env.Clone()
 driver_obj = []
 
 if env.get("deko3d"):
-    # Device build: all sources. The baker file is guarded by DEKO3D_SHADER_BAKER
-    # (unset here) so it compiles to nothing.
-    env_deko3d.add_source_files(driver_obj, "*.cpp")
+    # Device build: all sources, plus the runtime shader compiler used when a game's
+    # .dksh pack lacks a shader variant (or there is no pack): glslang (module) ->
+    # SPIR-V -> SPIRV-Cross -> GLSL -> uam -> DKSH, entirely on the Switch. The baker
+    # code is shared with the host tool (DEKO3D_RUNTIME_SHADER_COMPILE); only the uam
+    # step differs (in-process library instead of the uam executable).
+    import os
+    import re
+
+    env_deko3d.Append(CPPDEFINES=["DEKO3D_RUNTIME_SHADER_COMPILE"])
+
+    # SPIRV-Cross (GLSL target), same set as the host baker below.
+    sc_dir = "#thirdparty/spirv-cross/"
+    sc_sources = ["spirv_cfg.cpp", "spirv_cross.cpp", "spirv_cross_parsed_ir.cpp", "spirv_glsl.cpp", "spirv_parser.cpp"]
+    env_deko3d.Prepend(CPPPATH=[sc_dir, sc_dir + "include", "#thirdparty/spirv-headers/include/spirv/unified1"])
+    if "-fno-exceptions" in env_deko3d["CXXFLAGS"]:
+        env_deko3d["CXXFLAGS"].remove("-fno-exceptions")
+    env_deko3d.Append(CXXFLAGS=["-fexceptions"])  # SPIRV-Cross reports errors by throwing.
+    env_sc = env_deko3d.Clone()
+    env_sc.disable_warnings()
+    sc_obj = []
+    env_sc.add_source_files(sc_obj, [sc_dir + f for f in sc_sources])
+    env.drivers_sources += sc_obj
+
+    # uam (thirdparty/uam, shared with godot3-switch): built as one localized
+    # relocatable object so its Mesa GLSL compiler can't clash with the copy inside
+    # switch-mesa's libEGL.a (see the identical block in godot3-switch).
+    uam_dir = "#thirdparty/uam"
+    uam_abs = Dir(uam_dir).abspath
+    if not os.path.isfile(os.path.join(uam_abs, "generated", "glsl", "glsl_parser.cpp")):
+        print("deko3d: thirdparty/uam/generated is missing. Run drivers/deko3d/uam_generate.sh first.")
+        Exit(255)
+
+    def meson_sources(rel_dir):
+        out = []
+        path = os.path.join(uam_abs, rel_dir, "meson.build")
+        if not os.path.isfile(path):
+            return out
+        with open(path) as f:
+            text = f.read()
+        for block in re.findall(r"files\((.*?)\)", text, re.S):
+            for name in re.findall(r"'([^']+)'", block):
+                out.append(os.path.join(rel_dir, name))
+        for sub in re.findall(r"subdir\('([^']+)'\)", text):
+            out += meson_sources(os.path.join(rel_dir, sub))
+        return out
+
+    uam_sources = [uam_dir + "/" + s.replace(os.sep, "/") for s in meson_sources("") if os.path.basename(s) != "main.cpp"]
+    uam_sources += [
+        uam_dir + "/generated/glsl/glsl_parser.cpp",
+        uam_dir + "/generated/glsl/glsl_lexer.cpp",
+        uam_dir + "/generated/glsl/glcpp/glcpp-parse.c",
+        uam_dir + "/generated/glsl/glcpp/glcpp-lex.c",
+    ]
+
+    env_uam = env.Clone()
+    env_uam.disable_warnings()
+    env_uam["CCFLAGS"] = [f for f in env_uam["CCFLAGS"] if f not in ("-ffast-math", "-flto")]
+    if "-fno-exceptions" in env_uam["CXXFLAGS"]:
+        env_uam["CXXFLAGS"].remove("-fno-exceptions")
+    env_uam.Append(CCFLAGS=["-fno-fast-math", "-fvisibility=hidden"])
+    env_uam.Append(CXXFLAGS=["-fvisibility-inlines-hidden"])
+    env_uam.Append(CFLAGS=["-std=gnu99"])
+    env_uam.Append(CPPDEFINES=[("PACKAGE_STRING", '\\"uam-godot-switch\\"'), "DESKTOP", "_USE_MATH_DEFINES", "_GNU_SOURCE", "NDEBUG"])
+    env_uam.Prepend(
+        CPPPATH=[
+            uam_dir + "/source",
+            uam_dir + "/mesa-imported",
+            uam_dir + "/mesa-imported/glsl",
+            uam_dir + "/mesa-imported/glsl/glcpp",
+            uam_dir + "/generated",
+            uam_dir + "/generated/glsl",
+            uam_dir + "/generated/glsl/glcpp",
+        ]
+    )
+    uam_objs = []
+    env_uam.add_source_files(uam_objs, uam_sources)
+    env_uam.add_source_files(uam_objs, ["deko3d_uam.cpp"])
+    tool_prefix = env["CC"][: -len("gcc")] if env["CC"].endswith("gcc") else "aarch64-none-elf-"
+    uam_combined = env_uam.Command(
+        "deko3d_uam_combined.o",
+        uam_objs,
+        [
+            tool_prefix + "ld -r -o $TARGET $SOURCES",
+            # Localize hidden symbols; -R .group dissolves COMDAT groups so the final
+            # link can't discard ours in favour of libEGL's same-named ones.
+            tool_prefix + "objcopy --localize-hidden -R .group $TARGET",
+        ],
+    )
+    env.Append(LIBS=[env_uam.add_library("deko3d_uam", uam_combined)])
+
+    env_deko3d.add_source_files(driver_obj, [f for f in Glob("*.cpp", strings=True) if f != "deko3d_uam.cpp"])
 elif env.get("deko3d_shader_baker"):
     # Host bake tool: container + baker only, with SPIRV-Cross (GLSL).
     baker_sources = [

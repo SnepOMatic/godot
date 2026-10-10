@@ -37,5 +37,10 @@ fi
 
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 4)}"
 echo "==> scons platform=switch -j$JOBS $*"
-docker run --rm -it -v "$REPO_DIR:/godot" "$IMAGE" \
-    scons platform=switch -j"$JOBS" "$@"
+# deko3d builds link uam (on-device shader compiler); regenerate its parser
+# sources first if thirdparty/uam/generated is missing.
+# (ulimit: GCC's LTO backend segfaults on the default 8 MB stack.)
+docker run --rm -it --ulimit stack=-1:-1 -v "$REPO_DIR:/godot" "$IMAGE" bash -c '
+    ulimit -s unlimited 2>/dev/null || true
+    if [ ! -f thirdparty/uam/generated/glsl/glsl_parser.cpp ]; then bash drivers/deko3d/uam_generate.sh || exit 1; fi
+    exec scons platform=switch "$@"' _ -j"$JOBS" "$@"

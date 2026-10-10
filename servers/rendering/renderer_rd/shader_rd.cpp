@@ -409,22 +409,26 @@ void ShaderRD::_compile_variant(uint32_t p_variant, CompileData p_data) {
 		return; // Variant is disabled, return.
 	}
 
-	// TEMP deko3d diagnostic: reaching here on-device means the baked pack was
-	// missing this exact (shader, group, variant), so it's falling back to a
-	// runtime compile (which the device can't do). Names precisely what to bake.
-	{
-		static int s_deko_miss = 0;
-		if (s_deko_miss < 40) {
-			s_deko_miss++;
-			print_line(vformat("deko3d MISS: shader='%s' group=%d variant=%d ver_sha=%s", name, (int)p_data.group, (int)variant, _version_get_sha1(p_data.version)));
-		}
+	// deko3d diagnostic: reaching here on-device means neither the baked pack nor
+	// the user shader cache had this (shader, group, variant), so it is compiled on
+	// the Switch (glslang -> SPIRV-Cross -> uam) and then saved to user://shader_cache.
+	// Logs what was missing and how long it took (first 40 only).
+	static int s_deko_miss = 0;
+	const bool deko_log = s_deko_miss < 40;
+	if (deko_log) {
+		s_deko_miss++;
 	}
+	const uint64_t deko_t0 = OS::get_singleton()->get_ticks_msec();
 
 	Vector<String> variant_stage_sources = _build_variant_stage_sources(variant, p_data);
 	Vector<RD::ShaderStageSPIRVData> variant_stages = compile_stages(variant_stage_sources, dynamic_buffers);
 	ERR_FAIL_COND(variant_stages.is_empty());
 
 	Vector<uint8_t> shader_data = RD::get_singleton()->shader_compile_binary_from_spirv(variant_stages, name + ":" + itos(variant));
+	if (deko_log) {
+		print_line(vformat("deko3d MISS: shader='%s' group=%d variant=%d ver_sha=%s", name, (int)p_data.group, (int)variant, _version_get_sha1(p_data.version)));
+		print_line(vformat("deko3d MISS: compiled on device in %d ms (%s)", (int)(OS::get_singleton()->get_ticks_msec() - deko_t0), shader_data.is_empty() ? "FAILED" : "ok"));
+	}
 	ERR_FAIL_COND(shader_data.is_empty());
 
 	{

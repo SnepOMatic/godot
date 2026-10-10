@@ -38,6 +38,14 @@ if [[ "$GAME" == *.apk ]]; then
     GAME="$PCK"
 fi
 
+# Godot 3 packs (pack format v1) need no bake: the Godot 3 port compiles its
+# shaders on the Switch (cached in sdmc:/godot/shadercache/). Baking them with this
+# Godot 4 editor would only produce an unusable Godot 4 shader pack.
+if [[ "$(head -c 8 "$GAME" | od -An -tu4 -j4 | tr -d ' ')" == "1" ]]; then
+    echo "$GAME is a Godot 3 pack: nothing to bake. Copy it to sdmc:/godot/ and run it with the Godot 3 build."
+    exit 0
+fi
+
 RENDERING_DRIVER="vulkan"
 RENDERING_METHOD="mobile"
 

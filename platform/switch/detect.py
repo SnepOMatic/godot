@@ -47,9 +47,8 @@ def get_flags():
         "module_betsy_enabled": False,
         "module_cvtt_enabled": False,
         "module_xatlas_unwrap_enabled": False,
-        # deko3d loads baked DKSH shaders and the GL path compiles GLSL via the
-        # driver; no runtime GLSL->SPIR-V (glslang) is needed on device.
-        "module_glslang_enabled": False,
+        # glslang: built only with deko3d=yes (see modules/glslang/config.py), for
+        # on-device compilation of shader variants missing from the baked pack.
         # XR classes stay compiled in: game scripts often reference XRServer /
         # XROrigin3D / WebXRInterface etc. even when running flat, and fail to parse
         # without them. (No OpenXR runtime: openxr=False above.) Multiview shaders
@@ -120,6 +119,19 @@ def configure(env):
             print_error("ThinLTO is only compatible with LLVM, use `lto=full` instead.")
             sys.exit(255)
         env.Append(CCFLAGS=["-flto"])
-        env.Append(LINKFLAGS=["-flto"])
+        # =auto: run the LTRANS (code generation) stage on all cores. The WPA stage
+        # before it is inherently single-threaded.
+        env.Append(LINKFLAGS=["-flto=auto"])
+        # LTO inlines across translation units at link time, which makes GCC's
+        # -Wstringop-overflow / -Warray-bounds flag mbedTLS's constant-time helpers
+        # (mbedtls_ct_memcpy_if writing through a pointer it can't bound) as overflows.
+        # Known GCC false positives; the code is correct. Silence them at link time.
+        env.Append(LINKFLAGS=["-Wno-stringop-overflow", "-Wno-array-bounds"])
+        # Same story for these, all GCC LTO false positives seen on upstream code:
+        # -Wodr: text_server_adv's ICU data stub declares the ICU data symbol with its
+        #   own struct type (intentional; same layout).
+        # -Wfree-nonheap-object: CowData's static empty-buffer path in Object binds.
+        # -Walloc-size-larger-than: an unreachable size_t(-1) path in ICU filteredbrk.
+        env.Append(LINKFLAGS=["-Wno-odr", "-Wno-lto-type-mismatch", "-Wno-free-nonheap-object", "-Wno-alloc-size-larger-than"])
         env["AR"] = tool_prefix + "gcc-ar"
         env["RANLIB"] = tool_prefix + "gcc-ranlib"

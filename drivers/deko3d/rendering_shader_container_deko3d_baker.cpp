@@ -37,9 +37,13 @@
 // need iteration on the host are marked TODO(uam): (1) the exact uam CLI, and
 // (2) the GLSL binding model uam/deko3d expects vs. what SPIRV-Cross emits.
 
-#ifdef DEKO3D_SHADER_BAKER
+#if defined(DEKO3D_SHADER_BAKER) || defined(DEKO3D_RUNTIME_SHADER_COMPILE)
 
 #include "rendering_shader_container_deko3d.h"
+
+#ifdef DEKO3D_RUNTIME_SHADER_COMPILE
+#include "deko3d_uam.h"
+#endif
 
 #include "core/io/dir_access.h"
 #include "core/io/file_access.h"
@@ -695,6 +699,44 @@ static String _spirv_to_glsl(const Span<uint32_t> &p_spirv, const HashMap<uint64
 }
 
 // Runs uam to compile a GLSL source file into a DKSH module.
+#ifdef DEKO3D_RUNTIME_SHADER_COMPILE
+// On the Switch: uam linked in as a library (thirdparty/uam), compiled in memory.
+static bool _run_uam(RenderingDeviceCommons::ShaderStage p_stage, const String &p_glsl, PackedByteArray &r_dksh) {
+	Deko3dUamStage stage;
+	switch (p_stage) {
+		case RenderingDeviceCommons::SHADER_STAGE_VERTEX:
+			stage = DEKO3D_UAM_VERTEX;
+			break;
+		case RenderingDeviceCommons::SHADER_STAGE_FRAGMENT:
+			stage = DEKO3D_UAM_FRAGMENT;
+			break;
+		case RenderingDeviceCommons::SHADER_STAGE_COMPUTE:
+			stage = DEKO3D_UAM_COMPUTE;
+			break;
+		case RenderingDeviceCommons::SHADER_STAGE_TESSELATION_CONTROL:
+			stage = DEKO3D_UAM_TESS_CTRL;
+			break;
+		case RenderingDeviceCommons::SHADER_STAGE_TESSELATION_EVALUATION:
+			stage = DEKO3D_UAM_TESS_EVAL;
+			break;
+		default:
+			ERR_FAIL_V_MSG(false, "deko3d: unsupported shader stage for on-device compilation.");
+	}
+	const CharString src = p_glsl.utf8();
+	const uint64_t t0 = OS::get_singleton()->get_ticks_usec();
+	Deko3dUamResult res = deko3d_uam_compile(stage, src.get_data());
+	if (!res.ok) {
+		ERR_PRINT(vformat("deko3d: on-device uam compile failed for stage %s:\n%s", _uam_stage_arg(p_stage), String::utf8(res.log ? res.log : "")));
+		deko3d_uam_free(res);
+		return false;
+	}
+	r_dksh.resize(res.dksh_size);
+	memcpy(r_dksh.ptrw(), res.dksh, res.dksh_size);
+	deko3d_uam_free(res);
+	print_verbose(vformat("deko3d: compiled %s stage on device (%d bytes, %.1f ms)", _uam_stage_arg(p_stage), r_dksh.size(), (OS::get_singleton()->get_ticks_usec() - t0) / 1000.0));
+	return true;
+}
+#else
 static bool _run_uam(RenderingDeviceCommons::ShaderStage p_stage, const String &p_glsl, PackedByteArray &r_dksh) {
 	// Locate uam: $UAM override, else rely on PATH.
 	String uam = OS::get_singleton()->get_environment("UAM");
@@ -746,6 +788,8 @@ static bool _run_uam(RenderingDeviceCommons::ShaderStage p_stage, const String &
 	DirAccess::remove_absolute(out_path);
 	return len > 0;
 }
+
+#endif // DEKO3D_RUNTIME_SHADER_COMPILE
 
 bool RenderingShaderContainerDeko3d::_bake_code_from_spirv(const ReflectShader &p_shader) {
 	const LocalVector<ReflectShaderStage> &spirv_stages = p_shader.shader_stages;
@@ -896,4 +940,4 @@ bool RenderingShaderContainerDeko3d::_bake_code_from_spirv(const ReflectShader &
 	return true;
 }
 
-#endif // DEKO3D_SHADER_BAKER
+#endif // DEKO3D_SHADER_BAKER || DEKO3D_RUNTIME_SHADER_COMPILE

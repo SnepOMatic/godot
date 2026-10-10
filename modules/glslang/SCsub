@@ -69,6 +69,12 @@ if env["builtin_glslang"]:
 
     env_thirdparty = env_glslang.Clone()
     env_thirdparty.disable_warnings()
+    if env["platform"] == "switch":
+        # devkitA64 GCC 16's LTO backend segfaults on glslang (intermOut.cpp,
+        # TOutputTraverser::visitUnary). Build glslang as normal objects instead;
+        # they still link fine into the LTO'd binary.
+        env_thirdparty["CCFLAGS"] = [f for f in env_thirdparty["CCFLAGS"] if f != "-flto"]
+        env_thirdparty.Append(CCFLAGS=["-fno-lto"])
     env_thirdparty.add_source_files(thirdparty_obj, thirdparty_sources)
     env.modules_sources += thirdparty_obj
 

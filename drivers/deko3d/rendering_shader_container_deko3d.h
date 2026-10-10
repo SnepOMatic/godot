@@ -58,9 +58,9 @@ protected:
 	virtual uint32_t _format_version() const override;
 	virtual bool _set_code_from_spirv(const ReflectShader &p_shader) override;
 
-#ifdef DEKO3D_SHADER_BAKER
-	// Host-only: SPIR-V -> GLSL (SPIRV-Cross) -> DKSH (uam). Defined in
-	// rendering_shader_container_deko3d_baker.cpp, compiled only in the bake tool.
+#if defined(DEKO3D_SHADER_BAKER) || defined(DEKO3D_RUNTIME_SHADER_COMPILE)
+	// SPIR-V -> GLSL (SPIRV-Cross) -> DKSH (uam). Defined in
+	// rendering_shader_container_deko3d_baker.cpp (host bake tool, or on device).
 	bool _bake_code_from_spirv(const ReflectShader &p_shader);
 #endif
 };

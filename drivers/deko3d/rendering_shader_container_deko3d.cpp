@@ -41,10 +41,10 @@ uint32_t RenderingShaderContainerDeko3d::_format_version() const {
 }
 
 bool RenderingShaderContainerDeko3d::_set_code_from_spirv(const ReflectShader &p_shader) {
-#ifdef DEKO3D_SHADER_BAKER
-	// Host-only bake path: SPIR-V -> GLSL (SPIRV-Cross) -> DKSH (uam). Implemented
-	// in the desktop bake tool build, where SPIRV-Cross and the uam binary are
-	// available. See rendering_shader_container_deko3d_baker.cpp.
+#if defined(DEKO3D_SHADER_BAKER) || defined(DEKO3D_RUNTIME_SHADER_COMPILE)
+	// SPIR-V -> GLSL (SPIRV-Cross) -> DKSH (uam). Host bake tool: the uam
+	// executable. Device: uam linked in, used for shader variants missing from the
+	// game's .dksh pack. See rendering_shader_container_deko3d_baker.cpp.
 	return _bake_code_from_spirv(p_shader);
 #else
 	// On device, deko3d cannot compile shaders. They must be baked offline into a
@@ -59,13 +59,15 @@ Ref<RenderingShaderContainer> RenderingShaderContainerFormatDeko3d::create_conta
 }
 
 RenderingShaderContainerFormatDeko3d::ShaderLanguageVersion RenderingShaderContainerFormatDeko3d::get_shader_language_version() const {
-	// deko3d targets GL-family shading (uam consumes GLSL). Reported for parity;
-	// unused while _set_code_from_spirv() is a stub.
-	return SHADER_LANGUAGE_OPENGL_VERSION_4_5_0;
+	// Used as glslang's Vulkan client version when shaders are compiled on device
+	// (compile_glslang_shader always targets the Vulkan client: Godot's RD shaders use
+	// sets/push constants). Match the Vulkan driver the host bake tool runs on, so
+	// on-device SPIR-V is identical to the baked path's input.
+	return SHADER_LANGUAGE_VULKAN_VERSION_1_1;
 }
 
 RenderingShaderContainerFormatDeko3d::ShaderSpirvVersion RenderingShaderContainerFormatDeko3d::get_shader_spirv_version() const {
-	return SHADER_SPIRV_VERSION_1_3;
+	return SHADER_SPIRV_VERSION_1_4; // Same as the Vulkan driver (host bake input).
 }
 
 #endif // DEKO3D_ENABLED || DEKO3D_SHADER_BAKER

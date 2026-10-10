@@ -1,10 +1,11 @@
 # Build environment for the Godot Switch port.
 # Bakes scons and the switch-mesa portlibs (EGL / GLES / glapi / drm_nouveau)
-# into the devkitA64 image so containers start ready to build.
+# into the devkitA64 image so containers start ready to build. bison/flex/mako
+# regenerate uam's parser sources (drivers/deko3d/uam_generate.sh) if missing.
 FROM devkitpro/devkita64:latest
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends scons \
+    && apt-get install -y --no-install-recommends scons bison flex python3-mako \
     && rm -rf /var/lib/apt/lists/*
 
 # GL stack for the Compatibility renderer (platform/switch/detect.py links
