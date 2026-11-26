@@ -21,6 +21,8 @@
  */
 
 #include "codegen/nv50_ir.h"
+#include <stdlib.h>
+#include <string.h>
 #include "codegen/nv50_ir_target.h"
 #include "codegen/nv50_ir_build_util.h"
 
@@ -4049,8 +4051,29 @@ PostRADualIssue::visit(BasicBlock *bb)
 
 // =============================================================================
 
+// [Switch fork] Diagnosis: DEKO3D_UAM_SKIP=<Pass,Pass,...> skips the named
+// optimisation passes (e.g. "LoadPropagation,LocalCSE"), to find a pass that
+// miscompiles. Read once; names as in optimizeSSA/optimizePostRA below.
+static bool
+uamPassSkipped(const char *name)
+{
+   static const char *list = (const char *)-1;
+   if (list == (const char *)-1)
+      list = getenv("DEKO3D_UAM_SKIP");
+   if (!list || !*list)
+      return false;
+   const size_t n = strlen(name);
+   for (const char *p = list; (p = strstr(p, name)); p += n) {
+      const bool start = (p == list) || p[-1] == ',';
+      const bool end = p[n] == '\0' || p[n] == ',';
+      if (start && end)
+         return true;
+   }
+   return false;
+}
+
 #define RUN_PASS(l, n, f)                       \
-   if (level >= (l)) {                          \
+   if (level >= (l) && !uamPassSkipped(#n)) {   \
       if (dbgFlags & NV50_IR_DEBUG_VERBOSE)     \
          INFO("PEEPHOLE: %s\n", #n);            \
       n pass;                                   \

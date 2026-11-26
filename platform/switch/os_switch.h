@@ -32,6 +32,13 @@ public:
 	String get_dksh_cache_path() const { return dksh_cache_path; }
 
 	bool perf_logging = false;
+	// --switch-render-scale=<0.25..1>: the root viewport's 3D render scale, held
+	// there every frame (games may set their own from a settings menu). 0 = off.
+	float forced_render_scale = 0.0f;
+	// --switch-setting=rendering/anti_aliasing/quality/{msaa_3d,screen_space_aa}=N:
+	// also held on the root viewport every frame. -1 = not forced.
+	int forced_msaa_3d = -1;
+	int forced_screen_space_aa = -1;
 	virtual String get_distribution_name() const override;
 	virtual String get_version() const override;
 
@@ -58,6 +65,14 @@ public:
 	virtual Error kill(const ProcessID &p_pid) override;
 	virtual bool is_process_running(const ProcessID &p_pid) const override;
 	virtual int get_process_exit_code(const ProcessID &p_pid) const override;
+
+	// Horizon has no system fonts Godot can use, so text a game's own fonts can't
+	// draw (symbols, runes, braille... that PC builds borrow from the OS) shows
+	// as boxes. These offer fonts bundled in the NRO (romfs:/fonts/) plus any
+	// the user drops into sdmc:/godot/fonts/ as the "system" fallback fonts.
+	virtual Vector<String> get_system_fonts() const override;
+	virtual String get_system_font_path(const String &p_font_name, int p_weight = 400, int p_stretch = 100, bool p_italic = false) const override;
+	virtual Vector<String> get_system_font_path_for_text(const String &p_font_name, const String &p_text, const String &p_locale = String(), const String &p_script = String(), int p_weight = 400, int p_stretch = 100, bool p_italic = false) const override;
 
 	virtual String get_executable_path() const override;
 	void set_executable_path(const char *p_path);

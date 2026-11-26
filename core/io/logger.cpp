@@ -34,6 +34,7 @@
 #include "core/io/dir_access.h"
 #include "core/io/file_access.h"
 #include "core/object/script_backtrace.h"
+#include "core/os/os.h"
 #include "core/os/time.h"
 #include "core/templates/rb_set.h"
 
@@ -170,6 +171,14 @@ void RotatedFileLogger::rotate_file() {
 	file->detach_from_objectdb(); // Note: This FileAccess instance will exist longer than ObjectDB, therefore can't be registered in ObjectDB.
 }
 
+#ifdef HORIZON_ENABLED
+// [Switch fork] The engine log, for switch_log_flush(): HOME -> Close ends the
+// process in switch_exit_finish(), and the crash handler exits too, before the
+// logger is destroyed, so up to 250 ms of throttled lines would be lost.
+static RotatedFileLogger *s_switch_log = nullptr;
+
+#endif
+
 RotatedFileLogger::RotatedFileLogger(const String &p_base_path, int p_max_files) :
 		base_path(p_base_path.simplify_path()),
 		max_files(p_max_files > 0 ? p_max_files : 1) {
@@ -180,7 +189,31 @@ RotatedFileLogger::RotatedFileLogger(const String &p_base_path, int p_max_files)
 	strip_ansi_regex->detach_from_objectdb(); // Note: This RegEx instance will exist longer than ObjectDB, therefore can't be registered in ObjectDB.
 	strip_ansi_regex->compile("\u001b\\[((?:\\d|;)*)([a-zA-Z])");
 #endif // MODULE_REGEX_ENABLED
+
+#ifdef HORIZON_ENABLED
+	s_switch_log = this;
+#endif
 }
+
+#ifdef HORIZON_ENABLED
+RotatedFileLogger::~RotatedFileLogger() {
+	if (s_switch_log == this) {
+		s_switch_log = nullptr;
+	}
+}
+
+void RotatedFileLogger::flush_now() {
+	if (file.is_valid()) {
+		file->flush();
+	}
+}
+
+extern "C" void switch_log_flush(void) {
+	if (s_switch_log) {
+		s_switch_log->flush_now();
+	}
+}
+#endif
 
 void RotatedFileLogger::logv(const char *p_format, va_list p_list, bool p_err) {
 	if (!should_log(p_err)) {
@@ -213,11 +246,24 @@ void RotatedFileLogger::logv(const char *p_format, va_list p_list, bool p_err) {
 			Memory::free_static(buf);
 		}
 
+#ifdef HORIZON_ENABLED
+		// [Switch fork] Errors at once, the rest at most every 250 ms: a flush to
+		// the SD card costs milliseconds, so flushing every print made games that
+		// print each frame crawl, while never flushing loses the lines before a
+		// crash.
+		static uint64_t s_last_flush_usec = 0;
+		const uint64_t now_usec = OS::get_singleton() ? OS::get_singleton()->get_ticks_usec() : 0;
+		if (p_err || now_usec - s_last_flush_usec >= 250000) {
+			file->flush();
+			s_last_flush_usec = now_usec;
+		}
+#else
 		if (p_err || _flush_stdout_on_print) {
 			// Don't always flush when printing stdout to avoid performance
 			// issues when `print()` is spammed in release builds.
 			file->flush();
 		}
+#endif
 	}
 }
 

@@ -53,6 +53,7 @@
 #include "core/templates/hash_map.h"
 #include "core/templates/hash_set.h"
 #include "core/templates/local_vector.h"
+#include "core/templates/safe_refcount.h"
 
 #include "spirv_glsl.hpp"
 #include "spirv_parser.hpp"
@@ -106,6 +107,9 @@ static const uint32_t DEKO3D_TEX_TABLE_MAGIC_V2 = 0x32544B44; // "DKT2": adds th
 static const uint32_t DEKO3D_TEX_SAMPLER_SAME_UNIFORM = 0xFFFFFFFE; // SAMPLER_WITH_TEXTURE: sampler is in the image's uniform.
 static const uint32_t DEKO3D_TEX_SAMPLER_DEFAULT = 0xFFFFFFFF; // No sampler (texelFetch / input attachment): default sampler.
 static const int DEKO3D_SPEC_CONSTANT_MAX = 128;
+// Specializable-GLSL trailer after the texture table (see _bake_code_from_spirv).
+// MUST match the runtime's SPEC_GLSL_MAGIC.
+static const uint32_t DEKO3D_SPEC_GLSL_MAGIC = 0x4C474B44; // "DKGL"
 
 static bool _deko3d_is_ident_char(char32_t c) {
 	return is_ascii_alphanumeric_char(c) || c == '_';
@@ -517,10 +521,44 @@ static int _deko3d_binding_space(RenderingDeviceCommons::UniformType p_type) {
 }
 
 
+#ifdef DEKO3D_RUNTIME_SHADER_COMPILE
+// On-device compile timing, per thread (variants compile on worker threads):
+// ShaderRD::_compile_variant collects it for its log line.
+static thread_local uint64_t s_deko3d_cross_usec = 0;
+static thread_local uint64_t s_deko3d_uam_usec = 0;
+
+// deko3d_status_overlay.cpp: drives the "Compiling shaders" badge.
+void deko3d_shader_compile_begin();
+void deko3d_shader_compile_end();
+struct Deko3dCompileActivity {
+	Deko3dCompileActivity() { deko3d_shader_compile_begin(); }
+	~Deko3dCompileActivity() { deko3d_shader_compile_end(); }
+};
+
+void deko3d_bake_take_timing(uint64_t &r_cross_usec, uint64_t &r_uam_usec) {
+	r_cross_usec = s_deko3d_cross_usec;
+	r_uam_usec = s_deko3d_uam_usec;
+	s_deko3d_cross_usec = 0;
+	s_deko3d_uam_usec = 0;
+}
+
+struct Deko3dTimeScope {
+	uint64_t &acc;
+	uint64_t t0;
+	explicit Deko3dTimeScope(uint64_t &p_acc) :
+			acc(p_acc), t0(OS::get_singleton()->get_ticks_usec()) {}
+	~Deko3dTimeScope() { acc += OS::get_singleton()->get_ticks_usec() - t0; }
+};
+#define DEKO3D_TIME_SCOPE(m_acc) Deko3dTimeScope _deko3d_time_scope(m_acc)
+#else
+#define DEKO3D_TIME_SCOPE(m_acc)
+#endif
+
 // Transpiles one SPIR-V stage to GLSL that uam can consume. Returns empty on
 // failure (e.g. a buffer layout SPIRV-Cross can't express) so the caller skips
 // that variant instead of aborting the whole bake.
 static String _spirv_to_glsl(const Span<uint32_t> &p_spirv, const HashMap<uint64_t, uint32_t> &p_flat, bool p_pushconst_as_ssbo = false, LocalVector<uint32_t> *r_tex_table = nullptr, uint32_t *r_vertex_id_location = nullptr) {
+	DEKO3D_TIME_SCOPE(s_deko3d_cross_usec);
 	if (r_tex_table) {
 		r_tex_table->clear();
 	}
@@ -724,6 +762,7 @@ static bool _run_uam(RenderingDeviceCommons::ShaderStage p_stage, const String &
 	}
 	const CharString src = p_glsl.utf8();
 	const uint64_t t0 = OS::get_singleton()->get_ticks_usec();
+	DEKO3D_TIME_SCOPE(s_deko3d_uam_usec); // Includes waiting for uam's lock.
 	Deko3dUamResult res = deko3d_uam_compile(stage, src.get_data());
 	if (!res.ok) {
 		ERR_PRINT(vformat("deko3d: on-device uam compile failed for stage %s:\n%s", _uam_stage_arg(p_stage), String::utf8(res.log ? res.log : "")));
@@ -732,8 +771,27 @@ static bool _run_uam(RenderingDeviceCommons::ShaderStage p_stage, const String &
 	}
 	r_dksh.resize(res.dksh_size);
 	memcpy(r_dksh.ptrw(), res.dksh, res.dksh_size);
+	// Occupancy facts (the shader's name is on the "deko3d MISS" line that follows):
+	// a Maxwell SM has 64K registers, so warps/SM = 65536 / (32 * gprs), capped at 64.
+	print_line(vformat("deko3d uam: %s gprs=%d (max %d warps/SM) scratch/warp=%d code=%d",
+			_uam_stage_arg(p_stage), (int)res.num_gprs, res.num_gprs ? (int)MIN(64u, 65536u / (32u * ((res.num_gprs + 7u) & ~7u))) : 0,
+			(int)res.scratch_per_warp, (int)res.code_size));
 	deko3d_uam_free(res);
-	print_verbose(vformat("deko3d: compiled %s stage on device (%d bytes, %.1f ms)", _uam_stage_arg(p_stage), r_dksh.size(), (OS::get_singleton()->get_ticks_usec() - t0) / 1000.0));
+	const uint64_t usec = OS::get_singleton()->get_ticks_usec() - t0;
+	print_verbose(vformat("deko3d: compiled %s stage on device (%d bytes, %.1f ms)", _uam_stage_arg(p_stage), r_dksh.size(), usec / 1000.0));
+	if (usec > 20000000) {
+		// Pathologically slow for uam (most stages take < 10 s): keep the GLSL so
+		// it can be examined / reproduced with the host uam.
+		static SafeNumeric<uint32_t> s_slow_seq;
+		const String dir = "sdmc:/godot/slow_shaders";
+		DirAccess::make_dir_recursive_absolute(dir);
+		const String path = dir.path_join(vformat("%04d_%s_%ds.glsl", (int)s_slow_seq.increment(), _uam_stage_arg(p_stage), (int)(usec / 1000000)));
+		Ref<FileAccess> f = FileAccess::open(path, FileAccess::WRITE);
+		if (f.is_valid()) {
+			f->store_string(p_glsl);
+			print_line(vformat("deko3d: uam took %d s for a %s stage; GLSL saved to %s", (int)(usec / 1000000), _uam_stage_arg(p_stage), path));
+		}
+	}
 	return true;
 }
 #else
@@ -792,10 +850,16 @@ static bool _run_uam(RenderingDeviceCommons::ShaderStage p_stage, const String &
 #endif // DEKO3D_RUNTIME_SHADER_COMPILE
 
 bool RenderingShaderContainerDeko3d::_bake_code_from_spirv(const ReflectShader &p_shader) {
+#ifdef DEKO3D_RUNTIME_SHADER_COMPILE
+	Deko3dCompileActivity compile_activity; // On device: show the badge meanwhile.
+#endif
 	const LocalVector<ReflectShaderStage> &spirv_stages = p_shader.shader_stages;
 	shaders.resize(spirv_stages.size());
 
 	const String shader_label = String(shader_name.get_data());
+	// On device the name carries the variant ("SceneForwardMobileShaderRD:9", see
+	// ShaderRD::_compile_variant): compare the base name, and keep ':' out of file names.
+	const String shader_base = shader_label.get_slicec(':', 0);
 
 	// Build the flat per-type binding map from the full reflection (all sets),
 	// shared by every stage so a resource keeps one binding across stages and
@@ -840,7 +904,7 @@ bool RenderingShaderContainerDeko3d::_bake_code_from_spirv(const ReflectShader &
 		}
 		// TEMP: dump the generated GLSL for the blit-to-screen shader so we can
 		// inspect the push-constant UBO binding and the vertex logic.
-		if (shader_label == "BlitShaderRD" && !glsl.is_empty()) {
+		if (shader_base == "BlitShaderRD" && !glsl.is_empty()) {
 			print_line(vformat("===== deko3d BlitShaderRD stage %d GLSL =====\n%s\n===== end =====", (int)i, glsl));
 		}
 		if (glsl.is_empty()) {
@@ -853,12 +917,56 @@ bool RenderingShaderContainerDeko3d::_bake_code_from_spirv(const ReflectShader &
 		// single bake serves every variant. If the rewritten GLSL doesn't compile
 		// (e.g. a spec constant used where GLSL needs a compile-time constant), fall
 		// back to the original with the shader's default values baked in.
-		String glsl_spec = _spec_constants_to_ubo(glsl);
+		// Performance diagnosis (DEKO3D_BAKE_SPEC_DEFAULTS=1): keep spec constants as
+		// compile-time constants at their DEFAULT values instead (pipelines can't change
+		// them, so some features render wrong) -- measures what real per-pipeline
+		// specialization would save. Own shader cache (renderer_compositor_rd.cpp).
+		String glsl_spec = OS::get_singleton()->get_environment("DEKO3D_BAKE_SPEC_DEFAULTS").is_empty() ? _spec_constants_to_ubo(glsl) : glsl;
+		// Diagnosis (--switch-env=DEKO3D_BAKE_SHOW=<what>): 3D material shaders output
+		// one intermediate value instead of the lit colour: albedo, emission,
+		// ambient, diffuse (direct light) or specular. Uses its own shader cache
+		// (renderer_compositor_rd.cpp), so it never mixes with the real one.
+		{
+			const String show = OS::get_singleton()->get_environment("DEKO3D_BAKE_SHOW");
+			if (!show.is_empty() && shader_base == "SceneForwardMobileShaderRD" && stage.shader_stage == RenderingDeviceCommons::SHADER_STAGE_FRAGMENT &&
+					glsl_spec.contains("frag_color = out_color;")) {
+				String expr;
+				if (show == "albedo") {
+					expr = "albedo";
+				} else if (show == "emission") {
+					expr = "emission";
+				} else if (show == "ambient") {
+					expr = "ambient_light";
+				} else if (show == "diffuse") {
+					expr = "diffuse_light";
+				} else if (show == "specular") {
+					expr = "direct_specular_light + indirect_specular_light";
+				} else if (show == "tex") {
+					// StandardMaterial3D's raw albedo texture sample (other materials: unchanged).
+					expr = "m_albedo_tex.xyz";
+				} else if (show == "matcolor") {
+					// StandardMaterial3D's albedo colour from the material UBO.
+					expr = "material.m_albedo.xyz";
+				} else if (show == "uv") {
+					// UV as red/green (wrapped to 0..1).
+					expr = "vec3(fract(uv_interp), 0.0)";
+				}
+				const String probe = (show == "uv") ? String("uv_interp") : (show == "matcolor" ? String("m_albedo") : expr.get_slicec(' ', 0).get_slicec('.', 0));
+				if (!expr.is_empty() && _deko3d_contains_word(glsl_spec, probe)) {
+					glsl_spec = glsl_spec.replace("frag_color = out_color;", "frag_color = out_color; frag_color = vec4(vec3(" + expr + "), 1.0);");
+					static bool s_logged = false;
+					if (!s_logged) {
+						s_logged = true;
+						print_line("deko3d: DEKO3D_BAKE_SHOW=" + show + ": 3D materials output that value.");
+					}
+				}
+			}
+		}
 		// TEMP diagnostic (DEKO3D_BAKE_FORCE_BLUE=1): scene fragment shaders write pure
 		// blue on the left half of the screen, to test whether a shader-written blue
 		// survives the output path (render target -> tonemap -> composite).
 		if (!OS::get_singleton()->get_environment("DEKO3D_BAKE_FORCE_BLUE").is_empty() &&
-				shader_label == "SceneForwardMobileShaderRD" && stage.shader_stage == RenderingDeviceCommons::SHADER_STAGE_FRAGMENT &&
+				shader_base == "SceneForwardMobileShaderRD" && stage.shader_stage == RenderingDeviceCommons::SHADER_STAGE_FRAGMENT &&
 				glsl_spec.contains("frag_color = out_color;") && glsl_spec.contains("m_albedo_tex") && glsl_spec.contains("material.m_albedo")) {
 			// Left half: the material albedo as the shader reads it (expect white).
 			// Right half: the raw albedo texture sample (expect the white/blue checker).
@@ -879,7 +987,7 @@ bool RenderingShaderContainerDeko3d::_bake_code_from_spirv(const ReflectShader &
 			if (!dump_dir.is_empty()) {
 				DirAccess::make_dir_recursive_absolute(dump_dir);
 				static int s_dump_seq = 0;
-				const String fname = dump_dir.path_join(vformat("%s_%04d_%s.glsl", shader_label, s_dump_seq++, _uam_stage_arg(stage.shader_stage)));
+				const String fname = dump_dir.path_join(vformat("%s_%04d_%s.glsl", shader_label.replace(":", "_v"), s_dump_seq++, _uam_stage_arg(stage.shader_stage)));
 				Ref<FileAccess> df = FileAccess::open(fname, FileAccess::WRITE);
 				if (df.is_valid()) {
 					String table_txt = "// texture table (gl_binding count img_set img_binding smp_set smp_binding):\n";
@@ -923,6 +1031,31 @@ bool RenderingShaderContainerDeko3d::_bake_code_from_spirv(const ReflectShader &
 			w[tex_table.size()] = entry_count;
 			w[tex_table.size() + 1] = vertex_id_location;
 			w[tex_table.size() + 2] = DEKO3D_TEX_TABLE_MAGIC_V2;
+		}
+
+		// Specializable GLSL trailer (after the texture table):
+		//   [GLSL utf8 bytes][u32 byte length][DEKO3D_SPEC_GLSL_MAGIC]
+		// The stage's GLSL with specialization constants still as SPIR-V Cross's
+		// `#ifndef SPIRV_CROSS_CONSTANT_ID_N / #define ... <default>` macros (plus
+		// the texture-fetch workaround). The driver compiles a copy with each
+		// pipeline's real values #defined in front, so unused features compile out
+		// (see RenderingDeviceDriverDeko3d::_specialize_pipeline). The DKSH above
+		// (spec constants read from a UBO at run time) stays the fallback.
+		// Not stored for the diagnosis bakes (BAKE_SHOW, BAKE_SPEC_DEFAULTS), whose
+		// edits only exist in the fallback.
+		if (glsl.contains("SPIRV_CROSS_CONSTANT_ID_") && OS::get_singleton()->get_environment("DEKO3D_BAKE_SHOW").is_empty() &&
+				OS::get_singleton()->get_environment("DEKO3D_BAKE_SPEC_DEFAULTS").is_empty()) {
+			const CharString src = _wrap_texture_fetches(glsl, stage.shader_stage).utf8();
+			const uint32_t len = (uint32_t)src.length();
+			const int64_t base = dksh.size();
+			const int64_t padded = ((int64_t)len + 3) & ~int64_t(3);
+			dksh.resize(base + padded + 2 * sizeof(uint32_t));
+			uint8_t *p = dksh.ptrw() + base;
+			memcpy(p, src.get_data(), len);
+			memset(p + len, 0, padded - len);
+			uint32_t *w = (uint32_t *)(p + padded);
+			w[0] = len;
+			w[1] = DEKO3D_SPEC_GLSL_MAGIC;
 		}
 
 		// Store the DKSH blob the same way the other backends store native code:

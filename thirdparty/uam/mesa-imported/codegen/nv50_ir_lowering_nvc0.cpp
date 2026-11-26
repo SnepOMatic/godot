@@ -27,6 +27,7 @@
 #include "codegen/nv50_ir_lowering_nvc0.h"
 
 #include <limits>
+#include <stdlib.h> // getenv (DEKO3D_UAM_SSBO_BOUNDS)
 
 namespace nv50_ir {
 
@@ -2729,31 +2730,65 @@ NVC0LoweringPass::handleLDST(Instruction *i)
       // XXX come up with a way not to do this for EVERY little access but
       // rather to batch these up somehow. Unfortunately we've lost the
       // information about the field width by the time we get here.
-      /* fincs-edit: bound check disabled
-      Value *offset = bld.loadImm(NULL, i->getSrc(0)->reg.data.offset + typeSizeof(i->sType));
-      Value *length = loadBufLength32(ind, i->getSrc(0)->reg.fileIndex * 16);
-      Value *pred = new_LValue(func, FILE_PREDICATE);
-      */
+      // godot-switch: fincs disabled this bound check; out-of-range SSBO
+      // accesses then go straight to memory and page-fault the GPU (Disc Golf
+      // City). Mesa's check is restored (default on; DEKO3D_UAM_SSBO_BOUNDS=0
+      // turns it off): loads past the end return 0, stores are dropped.
+      static int ssboBounds = -1;
+      if (ssboBounds < 0) {
+         const char *e = getenv("DEKO3D_UAM_SSBO_BOUNDS");
+         ssboBounds = (e && *e == '0') ? 0 : 1;
+      }
+      // Loads with a register offset clamp it instead (godot-switch): the
+      // predicated form puts a 13-cycle predicate stall on every SSBO read; a
+      // MIN/MAX pair is plain ALU work. Out-of-range reads then return data from
+      // the end of the buffer rather than 0, which never faults either.
+      // Opt-in (DEKO3D_UAM_SSBO_CLAMP=1): with DEKO3D_UAM_SCHED the predicated
+      // form came out ahead (the clamp lengthens the address chain).
+      static int ssboClamp = -1;
+      if (ssboClamp < 0) {
+         const char *e = getenv("DEKO3D_UAM_SSBO_CLAMP");
+         ssboClamp = (e && *e == '1') ? 1 : 0; // Off: measured worse with the scheduler.
+      }
+      if (ssboBounds && ssboClamp && i->op == OP_LOAD && i->src(0).isIndirect(0)) {
+         const int32_t end = i->getSrc(0)->reg.data.offset + typeSizeof(i->sType);
+         Value *length = loadBufLength32(ind, i->getSrc(0)->reg.fileIndex * 16);
+         Value *lim = bld.mkOp2v(OP_SUB, TYPE_S32, bld.getSSA(), length, bld.loadImm(NULL, end));
+         lim = bld.mkOp2v(OP_MAX, TYPE_S32, bld.getSSA(), lim, bld.loadImm(NULL, 0));
+         Value *idx = bld.mkOp2v(OP_MIN, TYPE_S32, bld.getSSA(), i->getIndirect(0, 0), lim);
+         bld.mkOp2(OP_ADD, TYPE_U64, ptr, ptr, idx);
+         i->setIndirect(0, 1, NULL);
+         i->setIndirect(0, 0, ptr);
+         i->getSrc(0)->reg.file = FILE_MEMORY_GLOBAL;
+         return;
+      }
+      Value *offset = NULL, *length = NULL, *pred = NULL;
+      if (ssboBounds) {
+         offset = bld.loadImm(NULL, i->getSrc(0)->reg.data.offset + typeSizeof(i->sType));
+         length = loadBufLength32(ind, i->getSrc(0)->reg.fileIndex * 16);
+         pred = new_LValue(func, FILE_PREDICATE);
+      }
       if (i->src(0).isIndirect(0)) {
          bld.mkOp2(OP_ADD, TYPE_U64, ptr, ptr, i->getIndirect(0, 0));
-         //bld.mkOp2(OP_ADD, TYPE_U32, offset, offset, i->getIndirect(0, 0)); // fincs-edit: bound check disabled
+         if (ssboBounds)
+            bld.mkOp2(OP_ADD, TYPE_U32, offset, offset, i->getIndirect(0, 0));
       }
       i->setIndirect(0, 1, NULL);
       i->setIndirect(0, 0, ptr);
       i->getSrc(0)->reg.file = FILE_MEMORY_GLOBAL;
-      /* fincs-edit: bound check disabled
-      bld.mkCmp(OP_SET, CC_GT, TYPE_U32, pred, TYPE_U32, offset, length);
-      i->setPredicate(CC_NOT_P, pred);
-      if (i->defExists(0)) {
-         Value *zero, *dst = i->getDef(0);
-         i->setDef(0, bld.getSSA());
+      if (ssboBounds) {
+         bld.mkCmp(OP_SET, CC_GT, TYPE_U32, pred, TYPE_U32, offset, length);
+         i->setPredicate(CC_NOT_P, pred);
+         if (i->defExists(0)) {
+            Value *zero, *dst = i->getDef(0);
+            i->setDef(0, bld.getSSA());
 
-         bld.setPosition(i, true);
-         bld.mkMov((zero = bld.getSSA()), bld.mkImm(0))
-            ->setPredicate(CC_P, pred);
-         bld.mkOp2(OP_UNION, TYPE_U32, dst, i->getDef(0), zero);
+            bld.setPosition(i, true);
+            bld.mkMov((zero = bld.getSSA()), bld.mkImm(0))
+               ->setPredicate(CC_P, pred);
+            bld.mkOp2(OP_UNION, TYPE_U32, dst, i->getDef(0), zero);
+         }
       }
-      */
    }
 }
 

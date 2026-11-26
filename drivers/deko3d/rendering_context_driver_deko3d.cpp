@@ -56,6 +56,11 @@ RenderingContextDriverDeko3d::~RenderingContextDriverDeko3d() {
 // aborts the process silently, so log every report straight to the SD card (unbuffered,
 // survives the process dying) and to stderr.
 static void _deko3d_debug_callback(void *p_userdata, const char *p_context, DkResult p_result, const char *p_message) {
+	// Warnings (debug library, deko3d_debug=yes) can repeat every frame: keep the first ones.
+	static int s_warnings = 0;
+	if (p_result == DkResult_Success && ++s_warnings > 100) {
+		return;
+	}
 	FILE *f = fopen("sdmc:/godot/deko3d_errors.txt", "a");
 	if (f) {
 		fprintf(f, "deko3d error: context=%s result=%d msg=%s\n", p_context ? p_context : "(null)", (int)p_result, p_message ? p_message : "(null)");

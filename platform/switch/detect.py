@@ -25,6 +25,13 @@ def get_opts():
         # RenderingDeviceDriver (drivers/deko3d/) and links libdeko3d. Does not
         # render yet; the default renderer remains the GL Compatibility backend.
         BoolVariable("deko3d", "Build the (experimental, WIP) deko3d rendering driver", False),
+        # Diagnosis: link deko3d's validating debug library (libdeko3dd) into a
+        # release build. GPU faults and API misuse then reach the driver's debug
+        # callback (sdmc:/godot/deko3d_errors.txt) instead of a bare abort.
+        BoolVariable("deko3d_debug", "Link the validating debug deko3d library", False),
+        # C#/.NET (module_mono_enabled=yes): mono-nx checkout with its SDK release
+        # unpacked in the repo root (dotnet_runtime/artifacts, icu/libnx).
+        ("mono_nx_root", "Path to the mono-nx checkout (C#/.NET support)", "../mono-nx"),
     ]
 
 
@@ -57,7 +64,8 @@ def get_flags():
         "disable_xr": False,
         # No W^X JIT pages on Horizon.
         "builtin_pcre2_with_jit": False,
-        "supported": [],
+        # "mono": the C# module builds against mono-nx (module_mono_enabled=yes).
+        "supported": ["mono"],
     }
 
 
@@ -109,7 +117,83 @@ def configure(env):
         # Debug templates link the validation-heavy libdeko3dd; release links libdeko3d.
         # Prepend (not append): deko3d depends on libnx symbols (e.g. the error
         # applet), so with a single-pass linker it must appear BEFORE -lnx.
-        env.Prepend(LIBS=["deko3dd" if env["target"] == "template_debug" else "deko3d"])
+        env.Prepend(LIBS=["deko3dd" if (env["target"] == "template_debug" or env["deko3d_debug"]) else "deko3d"])
+
+    # C#/.NET through mono-nx's statically linked Mono runtime
+    # (platform/switch/switch_dotnet.cpp). The NRO is named switch_<target>.mono.nro.
+    if env.get("module_mono_enabled", False):
+        root = os.path.abspath(env["mono_nx_root"])
+        art = root + "/dotnet_runtime/artifacts"
+        cfg = None
+        for c in ("Release", "Debug"):
+            if os.path.isdir(art + "/obj/mono/libnx.arm64." + c + "/out/lib"):
+                cfg = c
+                break
+        if cfg is None:
+            print_error(
+                "module_mono_enabled=yes needs mono-nx with its SDK unpacked: no "
+                + art + "/obj/mono/libnx.arm64.{Release,Debug}. Set mono_nx_root=<path>."
+            )
+            sys.exit(255)
+        env["mono_nx_root_abs"] = root
+        env["mono_nx_include"] = art + "/bin/mono/libnx.arm64." + cfg + "/include/mono-2.0"
+        env.Append(CPPDEFINES=["SWITCH_DOTNET_ENABLED"])
+        mono_lib = art + "/obj/mono/libnx.arm64." + cfg + "/out/lib/"
+        native_lib = art + "/bin/native/net9.0-libnx-" + cfg + "-arm64/"
+        icu_lib = root + "/icu/libnx/lib/"
+        # Same set and order as mono-nx's native/interpreter Makefile; stubs for
+        # the components a game doesn't need (tracing, hot reload, debugger).
+        mono_libs = [
+            native_lib + "libSystem.IO.Compression.Native.a",
+            native_lib + "libSystem.Globalization.Native.a",
+            native_lib + "libSystem.Native.a",
+            icu_lib + "libicui18n.a",
+            icu_lib + "libicuuc.a",
+            icu_lib + "libicudata.a",
+            mono_lib + "libmonosgen-2.0.a",
+            mono_lib + "libmono-component-debugger-stub-static.a",
+            mono_lib + "libmono-component-diagnostics_tracing-stub-static.a",
+            mono_lib + "libmono-component-hot_reload-stub-static.a",
+            mono_lib + "libmono-component-marshal-ilgen-static.a",
+            art + "/obj/mono/libnx.arm64." + cfg + "/_deps/fetchzlibng-build/libz.a",
+        ]
+        for lib in mono_libs:
+            if not os.path.isfile(lib):
+                print_error("mono-nx library missing: " + lib)
+                sys.exit(255)
+
+        # mono-nx's ICU 77 and Godot's bundled ICU 78 (text_server_adv) are both
+        # linked. Godot's is renamed with a _godot suffix, but a few symbols are
+        # outside ICU's rename list and clash. Give them a different name inside
+        # copies of mono-nx's ICU archives (objcopy renames definitions and
+        # references alike, so each ICU keeps its own implementation).
+        icu_clashes = [
+            "uprv_getDefaultCodepage",
+            "_ZN8UCaseMapC1EPKcjP10UErrorCode",
+            "_ZN8UCaseMapC2EPKcjP10UErrorCode",
+            "_ZN8UCaseMapD1Ev",
+            "_ZN8UCaseMapD2Ev",
+        ]
+        import subprocess
+
+        renamed_dir = os.path.abspath("bin/obj/mononx_icu")
+        os.makedirs(renamed_dir, exist_ok=True)
+        for i, lib in enumerate(mono_libs):
+            if os.path.basename(lib) not in ("libicuuc.a", "libicui18n.a"):
+                continue
+            out = os.path.join(renamed_dir, os.path.basename(lib))
+            if not os.path.isfile(out) or os.path.getmtime(out) < os.path.getmtime(lib):
+                cmd = [tool_prefix + "objcopy"]
+                for sym in icu_clashes:
+                    cmd.append("--redefine-sym=" + sym + "=" + sym + "_mononx")
+                cmd += [lib, out]
+                if subprocess.call(cmd) != 0:
+                    print_error("objcopy failed renaming ICU symbols in " + lib)
+                    sys.exit(255)
+            mono_libs[i] = out
+        # Before -lnx (single-pass linker): they call into libnx/newlib.
+        env.Prepend(LIBS=[env.File(lib) for lib in mono_libs])
+        print("Switch: C#/.NET enabled with mono-nx (" + cfg + " runtime) from " + root)
 
     # LTO
     if env["lto"] == "auto":

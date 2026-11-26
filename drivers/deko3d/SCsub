@@ -30,6 +30,9 @@ if env.get("deko3d"):
     import re
 
     env_deko3d.Append(CPPDEFINES=["DEKO3D_RUNTIME_SHADER_COMPILE"])
+    if env.get("deko3d_debug"):
+        # GPU address registry in release builds too (fault reports name the allocation).
+        env_deko3d.Append(CPPDEFINES=["DEKO3D_TRACK_ALLOCS"])
 
     # SPIRV-Cross (GLSL target), same set as the host baker below.
     sc_dir = "#thirdparty/spirv-cross/"

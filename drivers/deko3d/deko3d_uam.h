@@ -25,6 +25,9 @@ struct Deko3dUamResult {
 	uint8_t *dksh = nullptr; // malloc'd DKSH blob (free with deko3d_uam_free).
 	size_t dksh_size = 0;
 	char *log = nullptr; // malloc'd, NUL-terminated compiler messages (may be empty).
+	uint32_t num_gprs = 0; // Registers per thread (occupancy: 64K regs / SM).
+	uint32_t scratch_per_warp = 0; // Local memory (register spills, arrays) per warp, bytes.
+	uint32_t code_size = 0; // Bytes of machine code.
 };
 
 // Compiles one stage. Thread-safe (uam's GL context is global, so calls are

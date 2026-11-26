@@ -714,13 +714,10 @@ void AudioServer::_mix_step_for_channel(AudioFrame *p_out_buf, AudioFrame *p_sou
 	}
 }
 
-AudioServer::AudioStreamPlaybackListNode *AudioServer::_find_playback_list_node(Ref<AudioStreamPlayback> p_playback) {
-	for (AudioStreamPlaybackListNode *playback_list_node : playback_list) {
-		if (playback_list_node->stream_playback == p_playback) {
-			return playback_list_node;
-		}
-	}
-	return nullptr;
+AudioServer::AudioStreamPlaybackListNode *AudioServer::_find_playback_list_node(const Ref<AudioStreamPlayback> &p_playback) {
+	MutexLock lock(playback_lookup_mutex);
+	AudioStreamPlaybackListNode **node = playback_lookup.getptr(p_playback.ptr());
+	return node ? *node : nullptr;
 }
 
 void AudioServer::_delete_stream_playback(Ref<AudioStreamPlayback> p_playback) {
@@ -732,6 +729,21 @@ void AudioServer::_delete_stream_playback(Ref<AudioStreamPlayback> p_playback) {
 }
 
 void AudioServer::_delete_stream_playback_list_node(AudioStreamPlaybackListNode *p_playback_node) {
+	{
+		MutexLock lock(playback_lookup_mutex);
+		const AudioStreamPlayback *key = p_playback_node->stream_playback.ptr();
+		AudioStreamPlaybackListNode **mapped = playback_lookup.getptr(key);
+		if (mapped && *mapped == p_playback_node) {
+			playback_lookup.erase(key);
+			// The same playback started twice: fall back to its other node.
+			for (AudioStreamPlaybackListNode *other : playback_list) {
+				if (other != p_playback_node && other->stream_playback.ptr() == key) {
+					playback_lookup[key] = other;
+					break;
+				}
+			}
+		}
+	}
 	// Remove the playback from the list, registering a destructor to be run on the main thread.
 	playback_list.erase(p_playback_node, [](AudioStreamPlaybackListNode *p) {
 		delete p->prev_bus_details;
@@ -1284,6 +1296,10 @@ void AudioServer::start_playback_stream(Ref<AudioStreamPlayback> p_playback, con
 	playback_node->state.store(AudioStreamPlaybackListNode::PLAYING);
 
 	playback_list.insert(playback_node);
+	{
+		MutexLock lock(playback_lookup_mutex);
+		playback_lookup[p_playback.ptr()] = playback_node;
+	}
 }
 
 void AudioServer::stop_playback_stream(Ref<AudioStreamPlayback> p_playback) {

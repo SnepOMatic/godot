@@ -53,14 +53,19 @@
 #include "core/os/os.h"
 #include "core/os/thread.h"
 
-#ifdef UNIX_ENABLED
+#if defined(UNIX_ENABLED) && !defined(HORIZON_ENABLED)
 #include <dlfcn.h>
 #endif
 
 #ifndef TOOLS_ENABLED
-#ifdef ANDROID_ENABLED
+#if defined(ANDROID_ENABLED) || defined(HORIZON_ENABLED)
 #include "../thirdparty/mono_delegates.h"
 #endif
+#endif
+
+#ifdef HORIZON_ENABLED
+// [Switch fork] Mono (mono-nx) is statically linked; see platform/switch/switch_dotnet.cpp.
+#include "platform/switch/switch_dotnet.h"
 #endif
 
 GDMono *GDMono::singleton = nullptr;
@@ -78,7 +83,7 @@ typedef int(CORECLR_DELEGATE_CALLTYPE *coreclr_initialize_fn)(const char *exePat
 coreclr_create_delegate_fn coreclr_create_delegate = nullptr;
 coreclr_initialize_fn coreclr_initialize = nullptr;
 
-#ifdef ANDROID_ENABLED
+#if defined(ANDROID_ENABLED) || defined(HORIZON_ENABLED)
 mono_install_assembly_preload_hook_fn mono_install_assembly_preload_hook = nullptr;
 mono_assembly_name_get_name_fn mono_assembly_name_get_name = nullptr;
 mono_assembly_name_get_culture_fn mono_assembly_name_get_culture = nullptr;
@@ -210,7 +215,10 @@ String find_hostfxr() {
 
 #ifndef TOOLS_ENABLED
 String find_monosgen() {
-#if defined(ANDROID_ENABLED)
+#if defined(HORIZON_ENABLED)
+	// Statically linked; OS_Switch::open_dynamic_library knows this name.
+	return SWITCH_DOTNET_RUNTIME_NAME;
+#elif defined(ANDROID_ENABLED)
 	// Android includes all native libraries in the libs directory of the APK
 	// so we assume it exists and use only the name to dlopen it.
 	return "libmonosgen-2.0.so";
@@ -334,7 +342,7 @@ bool load_coreclr(void *&r_coreclr_dll_handle) {
 	ERR_FAIL_COND_V(err != OK, false);
 	coreclr_create_delegate = (coreclr_create_delegate_fn)symbol;
 
-#ifdef ANDROID_ENABLED
+#if defined(ANDROID_ENABLED) || defined(HORIZON_ENABLED)
 	err = OS::get_singleton()->get_dynamic_library_symbol_handle(lib, "mono_install_assembly_preload_hook", symbol);
 	ERR_FAIL_COND_V(err != OK, false);
 	mono_install_assembly_preload_hook = (mono_install_assembly_preload_hook_fn)symbol;
@@ -521,7 +529,7 @@ godot_plugins_initialize_fn try_load_native_aot_library(void *&r_aot_dll_handle)
 #endif
 
 #ifndef TOOLS_ENABLED
-#ifdef ANDROID_ENABLED
+#if defined(ANDROID_ENABLED) || defined(HORIZON_ENABLED)
 MonoAssembly *load_assembly_from_pck(MonoAssemblyName *p_assembly_name, char **p_assemblies_path, void *p_user_data) {
 	constexpr bool ref_only = false;
 
@@ -540,6 +548,15 @@ MonoAssembly *load_assembly_from_pck(MonoAssemblyName *p_assembly_name, char **p
 
 	String path = GodotSharpDirs::get_api_assemblies_dir();
 	path = path.path_join(assembly_name);
+#ifdef HORIZON_ENABLED
+	// [Switch fork] The class library must match the runtime (mono-nx, .NET 9)
+	// and GodotSharp must match this engine, so those come from the SD card;
+	// only the game's own assemblies (and its NuGet libraries) from the pack.
+	const String sd_path = switch_dotnet_find_assembly(assembly_name);
+	if (!sd_path.is_empty()) {
+		path = sd_path;
+	}
+#endif
 
 	print_verbose(".NET: Loading assembly '" + assembly_name + "' from '" + path + "'.");
 
@@ -580,7 +597,7 @@ godot_plugins_initialize_fn initialize_coreclr_and_godot_plugins(bool &r_runtime
 
 	String assembly_name = Path::get_csharp_project_name();
 
-#ifdef ANDROID_ENABLED
+#if defined(ANDROID_ENABLED) || defined(HORIZON_ENABLED)
 	// Android requires installing a preload hook to load assemblies from inside the APK,
 	// other platforms can find the assemblies with the default lookup.
 	if (mono_install_assembly_preload_hook != nullptr) {
@@ -590,7 +607,33 @@ godot_plugins_initialize_fn initialize_coreclr_and_godot_plugins(bool &r_runtime
 
 	void *coreclr_handle = nullptr;
 	unsigned int domain_id = 0;
+#ifdef HORIZON_ENABLED
+	// [Switch fork] Interpreter mode, native-library shim, ICU; and the class
+	// library on the SD card as trusted platform assemblies (paths without the
+	// "sdmc:" device: the list separator is ':').
+	ERR_FAIL_COND_V_MSG(!switch_dotnet_prepare_runtime(), nullptr, ".NET: runtime setup failed.");
+	String tpa;
+	{
+		const char *const dirs[] = { SWITCH_DOTNET_DIR "override/", SWITCH_DOTNET_DIR "framework/" };
+		for (const char *dir : dirs) {
+			Ref<DirAccess> da = DirAccess::open(dir);
+			if (da.is_null()) {
+				continue;
+			}
+			for (const String &f : da->get_files()) {
+				if (f.get_extension().to_lower() == "dll") {
+					tpa += (tpa.is_empty() ? "" : ":") + String(dir) + f;
+				}
+			}
+		}
+	}
+	const CharString tpa_utf8 = tpa.utf8();
+	const char *prop_keys[] = { "TRUSTED_PLATFORM_ASSEMBLIES" };
+	const char *prop_values[] = { tpa_utf8.get_data() };
+	int rc = coreclr_initialize(nullptr, nullptr, 1, prop_keys, prop_values, &coreclr_handle, &domain_id);
+#else
 	int rc = coreclr_initialize(nullptr, nullptr, 0, nullptr, nullptr, &coreclr_handle, &domain_id);
+#endif
 	ERR_FAIL_COND_V_MSG(rc != 0, nullptr, ".NET: Failed to initialize CoreCLR.");
 
 	r_runtime_initialized = true;
@@ -684,7 +727,7 @@ void GDMono::initialize() {
 
 	void *godot_dll_handle = nullptr;
 
-#if defined(UNIX_ENABLED) && !defined(MACOS_ENABLED) && !defined(APPLE_EMBEDDED_ENABLED)
+#if defined(UNIX_ENABLED) && !defined(MACOS_ENABLED) && !defined(APPLE_EMBEDDED_ENABLED) && !defined(HORIZON_ENABLED)
 	// Managed code can access it on its own on other platforms
 	godot_dll_handle = dlopen(nullptr, RTLD_NOW);
 #endif

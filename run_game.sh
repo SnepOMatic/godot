@@ -52,6 +52,6 @@ nxlink -a 192.168.0.33 \
     -s bin/switch_template_debug.nro \
     --args "--rendering-driver ${RENDERING_DRIVER} \
             --rendering-method ${RENDERING_METHOD} \
-            --main-pack sdmc:/godot/${GAME}.pck \
-            --switch-dksh=sdmc:/godot/${GAME}.pck.dksh \
+            --main-pack \"sdmc:/godot/${GAME}.pck\" \
+            --switch-dksh \"sdmc:/godot/${GAME}.pck.dksh\" \
             --log-file sdmc:/godot/deko3d.log"

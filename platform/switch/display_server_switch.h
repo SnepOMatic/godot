@@ -54,6 +54,13 @@ class DisplayServerSwitch : public DisplayServer {
 
 public:
 	static void register_switch_driver();
+	// HOME -> Close (switch_exit.c): give the game its close request, as a
+	// desktop window close would, so it can save before shutting down.
+	void send_close_request() {
+		if (window_event_callback.is_valid()) {
+			window_event_callback.call(int(DisplayServerEnums::WINDOW_EVENT_CLOSE_REQUEST));
+		}
+	}
 
 	bool has_feature(DisplayServerEnums::Feature p_feature) const override;
 	String get_name() const override { return "Switch"; }

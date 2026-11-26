@@ -903,6 +903,35 @@ Error ProjectSettings::setup(const String &p_path, const String &p_main_pack, bo
 		}
 	}
 #endif
+#ifdef HORIZON_ENABLED
+	// [Switch fork] Per-game project-setting overrides from the launcher
+	// (--switch-setting=<path>=<value>, collected by platform/switch into this
+	// environment variable, one "path=value" per line). Values use Godot's text
+	// syntax (0, 1.5, false, "text", Color(...)); anything unparsable is a string.
+	// Applied here, before the servers start, so start-up settings (shadow filter
+	// quality, MSAA defaults, ...) take effect.
+	if (err == OK) {
+		const String overrides = OS::get_singleton()->get_environment("GODOT_SWITCH_PROJECT_SETTINGS");
+		for (const String &line : overrides.split("\n", false)) {
+			const int eq = line.find("=");
+			if (eq <= 0) {
+				continue;
+			}
+			const String key = line.substr(0, eq).strip_edges();
+			const String text = line.substr(eq + 1).strip_edges();
+			Variant value;
+			VariantParser::StreamString ss;
+			ss.s = text;
+			String parse_error;
+			int parse_line = 0;
+			if (VariantParser::parse(&ss, value, parse_error, parse_line) != OK) {
+				value = text;
+			}
+			set(key, value);
+			print_line(vformat("Switch: project setting %s = %s (--switch-setting).", key, value.get_construct_string()));
+		}
+	}
+#endif
 
 	// Updating the default value after the project settings have loaded.
 	bool use_hidden_directory = GLOBAL_GET("application/config/use_hidden_project_data_directory");

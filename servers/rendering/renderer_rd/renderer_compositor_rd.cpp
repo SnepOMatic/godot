@@ -329,7 +329,89 @@ RendererCompositorRD::RendererCompositorRD() {
 		// Attempt to create a folder for the shader cache that the user can write to. Shaders will only be attempted to be saved if this path exists.
 		String shader_cache_user_dir = Engine::get_singleton()->get_shader_cache_path();
 		if (shader_cache_user_dir.is_empty()) {
+#ifdef HORIZON_ENABLED
+			// [Switch fork] One cache for every game: with no baked pack, deko3d
+			// compiles shaders on the console (about a minute for the engine's own
+			// canvas/particles/... set alone), and per-game user:// caches made each
+			// new game pay that again. Entries are keyed by a hash of the shader's
+			// code and defines, so games can't collide.
+			// "uam3": baked shaders carry their specializable GLSL (per-pipeline
+			// specialization, see the deko3d baker); "uam2" (no GLSL) and older
+			// binaries directly in sdmc:/switch/godot4 are no longer used (safe to
+			// delete).
+			// "uam4": storage-buffer bounds checks restored in uam (out-of-range
+			// SSBO reads page-faulted the GPU); uam3 binaries lack them (safe to delete).
+			// "uam5": uam's scheduler, small-array lowering and if-conversion on by
+			// default; uam4 binaries were compiled without them (safe to delete).
+			shader_cache_user_dir = "sdmc:/switch/godot4/uam5";
+			{
+				// Diagnosis shaders (DEKO3D_BAKE_SHOW, see the deko3d baker) get their
+				// own cache, so they never mix with the real one.
+				const String show = OS::get_singleton()->get_environment("DEKO3D_BAKE_SHOW");
+				const String opt = OS::get_singleton()->get_environment("DEKO3D_UAM_OPT");
+				String tag;
+				if (!show.is_empty()) {
+					tag += show.validate_filename();
+				}
+				if (!opt.is_empty()) {
+					tag += (tag.is_empty() ? "opt" : "_opt") + opt.validate_filename();
+				}
+				if (!OS::get_singleton()->get_environment("DEKO3D_UAM_NO_REUSE").is_empty()) {
+					tag += tag.is_empty() ? "noreuse" : "_noreuse";
+				}
+				const String safe_sched = OS::get_singleton()->get_environment("DEKO3D_UAM_SAFE_SCHED");
+				if (!safe_sched.is_empty()) {
+					tag += (tag.is_empty() ? "safesched" : "_safesched") + safe_sched.validate_filename();
+				}
+				if (!OS::get_singleton()->get_environment("DEKO3D_UAM_NO_TEXS").is_empty()) {
+					tag += tag.is_empty() ? "notexs" : "_notexs";
+				}
+				const String min6 = OS::get_singleton()->get_environment("DEKO3D_UAM_MIN6");
+				if (!min6.is_empty()) {
+					// Long op lists: keep the folder name short but unique.
+					tag += (tag.is_empty() ? "min6_" : "_min6_") + String::num_uint64(min6.hash(), 16);
+				}
+				const String min_n = OS::get_singleton()->get_environment("DEKO3D_UAM_MIN_N");
+				if (!min_n.is_empty()) {
+					tag += (tag.is_empty() ? "minn" : "_minn") + min_n.validate_filename();
+				}
+				if (!OS::get_singleton()->get_environment("DEKO3D_BAKE_SPEC_DEFAULTS").is_empty()) {
+					tag += tag.is_empty() ? "specdefaults" : "_specdefaults";
+				}
+				// Compiler switches that change uam's output each get their own cache.
+				static const char *const uam_vars[][2] = {
+					{ "DEKO3D_UAM_SSBO_BOUNDS", "ssbobounds_" },
+					{ "DEKO3D_UAM_SSBO_CLAMP", "ssboclamp_" },
+					{ "DEKO3D_UAM_SCHED", "sched_" },
+					{ "DEKO3D_UAM_NO_INDIRECT_TEMP", "noindtemp_" },
+					{ "DEKO3D_UAM_IF_THRESHOLD", "ifthr_" },
+				};
+				for (const auto &uv : uam_vars) {
+					const String v = OS::get_singleton()->get_environment(uv[0]);
+					if (!v.is_empty()) {
+						tag += (tag.is_empty() ? String(uv[1]) : "_" + String(uv[1])) + v.validate_filename();
+					}
+				}
+				const String frag_min2 = OS::get_singleton()->get_environment("DEKO3D_UAM_FRAG_MIN2");
+				if (!frag_min2.is_empty()) {
+					tag += (tag.is_empty() ? "fragmin2_" : "_fragmin2_") + frag_min2.validate_filename();
+				}
+				const String diag_stage = OS::get_singleton()->get_environment("DEKO3D_UAM_DIAG_STAGE");
+				if (!diag_stage.is_empty()) {
+					tag += (tag.is_empty() ? "stage_" : "_stage_") + diag_stage.validate_filename();
+				}
+				const String skip = OS::get_singleton()->get_environment("DEKO3D_UAM_SKIP");
+				if (!skip.is_empty()) {
+					tag += (tag.is_empty() ? "skip_" : "_skip_") + skip.replace(",", "_").validate_filename();
+				}
+				if (!tag.is_empty()) {
+					shader_cache_user_dir = "sdmc:/switch/godot4/diag_" + tag;
+				}
+			}
+			DirAccess::make_dir_recursive_absolute(shader_cache_user_dir);
+#else
 			shader_cache_user_dir = "user://";
+#endif
 		}
 
 		Ref<DirAccess> user_da = DirAccess::open(shader_cache_user_dir);

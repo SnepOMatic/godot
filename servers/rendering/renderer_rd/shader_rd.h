@@ -90,6 +90,12 @@ private:
 		bool dirty;
 		bool initialize_needed;
 		bool embedded;
+#ifdef DEKO3D_ENABLED
+		// [Switch fork] Groups compiled on first use (see _deko3d_lazy_compile),
+		// and the variants already attempted (compiled, loaded or failed).
+		LocalVector<uint8_t> lazy_groups;
+		LocalVector<uint8_t> lazy_attempted;
+#endif
 	};
 
 	struct CompileData {
@@ -180,6 +186,12 @@ private:
 	String _get_cache_file_path(Version *p_version, int p_group, const String &p_api_name, bool p_user_dir);
 	bool _load_from_cache(Version *p_version, int p_group);
 	void _save_to_cache(Version *p_version, int p_group);
+#ifdef DEKO3D_ENABLED
+	String _variant_cache_file_path(Version *p_version, int p_group, int p_variant);
+	void _deko3d_drop_variant_files(Version *p_version, int p_group);
+	static bool _deko3d_lazy_enabled();
+	void _deko3d_lazy_compile(Version *p_version, int p_group, int p_variant);
+#endif
 	void _initialize_cache();
 	void _version_set(Version *p_version, const HashMap<String, String> &p_code, const Vector<String> &p_custom_defines);
 
@@ -223,6 +235,12 @@ public:
 		if (!version->valid) {
 			return RID();
 		}
+
+#ifdef DEKO3D_ENABLED
+		if (group < version->lazy_groups.size() && version->lazy_groups[group] && !version->lazy_attempted[p_variant]) {
+			_deko3d_lazy_compile(version, group, p_variant);
+		}
+#endif
 
 		return version->variants[p_variant];
 	}

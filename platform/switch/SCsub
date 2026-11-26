@@ -10,8 +10,23 @@ files = [
     "display_server_switch.cpp",
     "gl_manager_switch.cpp",
     "joypad_switch.cpp",
+    "switch_keymap.cpp",
     "switch_mbedtls_entropy.c",
+    "switch_exit.c",
+    "switch_crash_handler.c",  # CPU faults -> sdmc:/godot/crash_godot4.txt
+    "switch_cpu_sampler.c",  # SWITCH_CPU_SAMPLE=1 -> sdmc:/godot/cpu_samples.txt
 ]
+
+if env.get("module_mono_enabled", False):
+    # C#/.NET (see switch_dotnet.cpp): our glue plus mono-nx's static "dlopen"
+    # tables and ICU/IO helpers, compiled here (objects stay in this tree).
+    env_dotnet = env.Clone()
+    shared = env["mono_nx_root_abs"] + "/native/shared"
+    env_dotnet.Append(CPPPATH=[env["mono_nx_include"], shared, env["mono_nx_root_abs"] + "/icu/libnx/include"])
+    env_dotnet.Append(CPPDEFINES=[("U_DISABLE_RENAMING", 1)])
+    files.append(env_dotnet.Object("switch_dotnet.cpp"))
+    for src in ["dl_shim.c", "dl_shim_dotnet.c", "dl_shim_libnx.c", "io_util.c", "io_shims.c"]:
+        files.append(env_dotnet.Object("#platform/switch/mononx_" + src.replace(".c", ""), shared + "/" + src))
 
 prog = env.add_program("#bin/godot", files)
 
@@ -24,10 +39,12 @@ env.Command(
     dkp + "/tools/bin/nacptool --create Godot 'Stary & Cpasjuste' " + version_str + " $TARGET",
 )
 
+nro = "#bin/switch_${target}" + (".mono" if env.get("module_mono_enabled", False) else "") + ".nro"
+
 env.Command(
-    "#bin/switch_${target}.nro",
+    nro,
     prog,
     dkp
     + "/tools/bin/elf2nro $SOURCE $TARGET --icon=platform/switch/icon.jpg --nacp=platform/switch/nacp_default.nacp --romfsdir=platform/switch/romfs",
 )
-env.Depends(target="#bin/switch_${target}.nro", dependency="nacp_default.nacp")
+env.Depends(target=nro, dependency="nacp_default.nacp")

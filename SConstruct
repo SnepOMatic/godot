@@ -887,6 +887,11 @@ else:
         if methods.is_apple_clang(env):
             # Apple Clang, its linker doesn't like -s.
             env.AppendUnique(LINKFLAGS=["-Wl,-S", "-Wl,-x", "-Wl,-dead_strip"])
+        elif env["platform"] == "switch":
+            # Switch: keep the symbol table in the ELF so Atmosphere crash-report
+            # addresses can be resolved. elf2nro copies only the segments, so the
+            # NRO's code (and its size) is unchanged.
+            pass
         else:
             env.AppendUnique(LINKFLAGS=["-s"])
 

@@ -21,6 +21,7 @@
  */
 
 #include "codegen/nv50_ir.h"
+#include <stdlib.h>
 #include "codegen/nv50_ir_target.h"
 
 #include <algorithm>
@@ -2139,6 +2140,17 @@ RegAlloc::InsertConstraintsPass::condenseSrcs(Instruction *insn,
 bool
 RegAlloc::InsertConstraintsPass::isScalarTexGM107(TexInstruction *tex)
 {
+   // [Switch fork] Diagnosis: DEKO3D_UAM_NO_TEXS=1 never uses the compact
+   // TEXS/TLDS/TLD4S forms (always the full TEX/TLD/TLD4), to test them as the
+   // source of wrong texture-result channels.
+   static int noTexs = -1;
+   if (noTexs < 0) {
+      const char *v = getenv("DEKO3D_UAM_NO_TEXS");
+      noTexs = (v && atoi(v) != 0) ? 1 : 0;
+   }
+   if (noTexs)
+      return false;
+
    if (tex->tex.sIndirectSrc >= 0 ||
        tex->tex.rIndirectSrc >= 0 ||
        tex->tex.derivAll)

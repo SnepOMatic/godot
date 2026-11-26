@@ -40,6 +40,10 @@ public:
 	bool CompileGlsl(const char* glsl);
 	void OutputDksh(const char* dkshFile);
 	void OutputDkshStream(FILE* f); // godot-switch: in-memory output (open_memstream)
+	// godot-switch: stats of the last compile (valid after OutputDksh*).
+	uint32_t GetNumGprs() const { return m_dkph.num_gprs; }
+	uint32_t GetScratchSize() const { return m_dkph.per_warp_scratch_sz; }
+	uint32_t GetCodeSize() const { return m_codeSize; }
 	void OutputRawCode(const char* rawFile);
 	void OutputTgsi(const char* tgsiFile);
 };

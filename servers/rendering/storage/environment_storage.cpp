@@ -30,8 +30,22 @@
 
 #include "environment_storage.h"
 
+#include "core/string/print_string.h"
+
+#ifdef HORIZON_ENABLED
+#include <stdlib.h>
+// [Switch fork] Rendering diagnosis (--switch-env=NAME=1): switch off one
+// environment feature for every environment, to find which one is at fault.
+static bool _switch_env_off(const char *p_name) {
+	const char *v = getenv(p_name);
+	return v && atoi(v) != 0;
+}
+#define SWITCH_ENV_OFF(m_name) ([]() { static const bool s_off = _switch_env_off(m_name); if (s_off) { static bool s_logged = false; if (!s_logged) { s_logged = true; print_line(String("Switch: diagnosis switch ") + m_name + " is on."); } } return s_off; }())
+#endif
+
 #ifdef DEBUG_ENABLED
 #include "core/os/os.h"
+
 #endif
 
 // Storage
@@ -164,6 +178,11 @@ int RendererEnvironmentStorage::environment_get_canvas_max_layer(RID p_env) cons
 }
 
 RSE::EnvironmentAmbientSource RendererEnvironmentStorage::environment_get_ambient_source(RID p_env) const {
+#ifdef HORIZON_ENABLED
+	if (SWITCH_ENV_OFF("SWITCH_NO_SKY_AMBIENT")) {
+		return RSE::ENV_AMBIENT_SOURCE_DISABLED;
+	}
+#endif
 	Environment *env = environment_owner.get_or_null(p_env);
 	ERR_FAIL_NULL_V(env, RSE::ENV_AMBIENT_SOURCE_BG);
 	return env->ambient_source;
@@ -188,6 +207,11 @@ float RendererEnvironmentStorage::environment_get_ambient_sky_contribution(RID p
 }
 
 RSE::EnvironmentReflectionSource RendererEnvironmentStorage::environment_get_reflection_source(RID p_env) const {
+#ifdef HORIZON_ENABLED
+	if (SWITCH_ENV_OFF("SWITCH_NO_REFLECTIONS")) {
+		return RSE::ENV_REFLECTION_SOURCE_DISABLED;
+	}
+#endif
 	Environment *env = environment_owner.get_or_null(p_env);
 	ERR_FAIL_NULL_V(env, RSE::ENV_REFLECTION_SOURCE_BG);
 	return env->reflection_source;
@@ -572,6 +596,11 @@ void RendererEnvironmentStorage::environment_set_glow(RID p_env, bool p_enable, 
 }
 
 bool RendererEnvironmentStorage::environment_get_glow_enabled(RID p_env) const {
+#ifdef HORIZON_ENABLED
+	if (SWITCH_ENV_OFF("SWITCH_NO_GLOW")) {
+		return false;
+	}
+#endif
 	Environment *env = environment_owner.get_or_null(p_env);
 	ERR_FAIL_NULL_V(env, false);
 	return env->glow_enabled;
@@ -911,6 +940,11 @@ void RendererEnvironmentStorage::environment_set_adjustment(RID p_env, bool p_en
 }
 
 bool RendererEnvironmentStorage::environment_get_adjustments_enabled(RID p_env) const {
+#ifdef HORIZON_ENABLED
+	if (SWITCH_ENV_OFF("SWITCH_NO_ADJUSTMENTS")) {
+		return false;
+	}
+#endif
 	Environment *env = environment_owner.get_or_null(p_env);
 	ERR_FAIL_NULL_V(env, false);
 	return env->adjustments_enabled;

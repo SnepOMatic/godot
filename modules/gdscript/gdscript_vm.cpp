@@ -2297,7 +2297,16 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 					OPCODE_BREAK;
 				}
 #else
-				Object *base_obj = *VariantInternal::get_object(base);
+				// [Switch fork] Release builds took the object pointer unchecked and
+				// crashed (null member-function call) when a script called a native
+				// method on null or on a freed object. Debug builds report it and leave
+				// the function; do the same here. The ObjectDB lookup is cheap.
+				Object *base_obj = base->get_validated_object();
+				if (unlikely(!base_obj)) {
+					const String msg = "Cannot call method '" + String(method->get_name()) + "' on a null value (or a previously freed instance).";
+					_err_print_error(String(name).utf8().get_data(), String(source).utf8().get_data(), line, msg.utf8().get_data(), false, ERR_HANDLER_SCRIPT);
+					OPCODE_BREAK;
+				}
 #endif
 
 				Variant **argptrs = instruction_args;
@@ -2350,7 +2359,16 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 					OPCODE_BREAK;
 				}
 #else
-				Object *base_obj = *VariantInternal::get_object(base);
+				// [Switch fork] Release builds took the object pointer unchecked and
+				// crashed (null member-function call) when a script called a native
+				// method on null or on a freed object. Debug builds report it and leave
+				// the function; do the same here. The ObjectDB lookup is cheap.
+				Object *base_obj = base->get_validated_object();
+				if (unlikely(!base_obj)) {
+					const String msg = "Cannot call method '" + String(method->get_name()) + "' on a null value (or a previously freed instance).";
+					_err_print_error(String(name).utf8().get_data(), String(source).utf8().get_data(), line, msg.utf8().get_data(), false, ERR_HANDLER_SCRIPT);
+					OPCODE_BREAK;
+				}
 #endif
 				Variant **argptrs = instruction_args;
 #ifdef DEBUG_ENABLED

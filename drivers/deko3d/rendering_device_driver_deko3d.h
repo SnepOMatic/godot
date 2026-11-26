@@ -65,14 +65,24 @@ class RenderingContextDriverDeko3d;
 #define DK_DIAG_LOG(...) print_line(__VA_ARGS__)
 #define DK_RECORD_ALLOC(m_addr, m_size, m_what) deko3d_record_alloc(m_addr, m_size, m_what)
 #define DK_RECORD_FREE(m_addr, m_present) deko3d_record_free(m_addr, m_present)
+#elif defined(DEKO3D_TRACK_ALLOCS)
+// deko3d_debug=yes release builds: only the GPU address registry, so a GPU page
+// fault reported by libdeko3dd names the allocation (deko3d_errors.txt).
+#define DK_RECORD_ALLOC(m_addr, m_size, m_what) deko3d_record_alloc(m_addr, m_size, m_what)
+#define DK_RECORD_FREE(m_addr, m_present) deko3d_record_free(m_addr, m_present)
+#endif
+
+#ifdef DEKO3D_DIAG
 // Evaluates the context string only when the object is NOT live.
 #define DK_LIVE_OK(m_obj, m_what, m_ctx) (_live_has(m_obj) || _live_report(m_obj, m_what, m_ctx))
 #define DK_LIVE_ADD(m_obj) _live_add(m_obj)
 #define DK_LIVE_REMOVE(m_obj) _live_remove(m_obj)
 #else
 #define DK_DIAG_LOG(...) ((void)0)
+#ifndef DEKO3D_TRACK_ALLOCS
 #define DK_RECORD_ALLOC(m_addr, m_size, m_what) ((void)0)
 #define DK_RECORD_FREE(m_addr, m_present) ((void)0)
+#endif
 #define DK_LIVE_OK(m_obj, m_what, m_ctx) (true)
 #define DK_LIVE_ADD(m_obj) ((void)0)
 #define DK_LIVE_REMOVE(m_obj) ((void)0)
@@ -85,12 +95,16 @@ void deko3d_record_alloc(uint64_t p_addr, uint64_t p_size, const char *p_what);
 void deko3d_record_free(uint64_t p_addr, uint64_t p_present);
 void deko3d_describe_gpu_address(uint64_t p_addr, FILE *p_file);
 
+#include "deko3d_status_overlay.h"
+
 class RenderingDeviceDriverDeko3d : public RenderingDeviceDriver {
 	RenderingContextDriverDeko3d *context_driver = nullptr;
 
 	// Owned by the context driver; cached here for convenience. deko3d handles
 	// are lightweight wrappers around a pointer, so copying is fine.
 	dk::Device device;
+	// "Loading" screen + "Compiling shaders" badge (deko3d_status_overlay.cpp).
+	Deko3dStatusOverlay status_overlay;
 
 	uint32_t frame_count = 1;
 
@@ -118,13 +132,27 @@ class RenderingDeviceDriverDeko3d : public RenderingDeviceDriver {
 		// recorder + memory, or beginning one wipes the other's recorded commands.
 		// These are the private per-command-buffer recorders owned by this pool.
 		LocalVector<CommandPoolInfo *> buffer_recorders;
+		// Overflow memory for this recorder (see _cmdbuf_add_mem): a big frame or
+		// a level's worth of texture uploads can outgrow `mem`, and deko3d aborts
+		// the process when a command buffer runs out with no callback. Kept and
+		// reused after a reset; `extra_used` counts the ones in the current recording.
+		DkDevice device = nullptr;
+		LocalVector<dk::MemBlock> extra_mem;
+		uint32_t extra_used = 0;
 	};
+	static void _cmdbuf_add_mem(void *p_user_data, DkCmdBuf p_cmdbuf, size_t p_min_size);
+	static void _cmdbuf_restart(CommandPoolInfo *p_pool);
 
 	struct RenderPassInfo; // Referenced by CommandBufferInfo below; defined later.
 	struct FramebufferInfo;
 	struct TextureInfo;
+	struct SwapChainInfo;
 	struct ShaderInfo;
 	struct UniformSetInfo;
+	// Diagnosis (--switch-env=DEKO3D_DUMP_FRAME=<n>): at present <n>, read back the
+	// presented image and the first few 1024x1024 ETC2 textures to the SD card.
+	void _diag_readback(dk::Queue &p_queue, const dk::Image &p_image, uint32_t p_mip, uint32_t p_width, uint32_t p_height, uint32_t p_bytes, const char *p_path);
+	void _diag_dump_frame(dk::Queue &p_queue, SwapChainInfo *p_sc);
 
 public:
 	// Max Godot descriptor sets tracked per command buffer for texture resolution.
@@ -137,6 +165,7 @@ private:
 	struct CommandBufferInfo {
 		CommandPoolInfo *pool = nullptr;
 		DkCmdList list = 0; // Set by command_buffer_end(); consumed on submit.
+		int32_t prof_gpu_slot = -1; // DEKO3D_PROFILE: GPU timestamp pair of this recording.
 		DkPrimitive bound_primitive = DkPrimitive_Triangles; // Set at pipeline bind, used at draw.
 		// Whether the currently-bound pipeline has a usable shader. A shader that
 		// failed to bake/load has empty stages; recording a bind/draw/dispatch for
@@ -159,7 +188,16 @@ private:
 		UniformSetInfo *cmp_sets[MAX_BOUND_SETS] = {};
 		bool gfx_tex_dirty = true;
 		bool cmp_tex_dirty = true;
+		// Draw-time checks (see _draw_resources_ok): vertex buffer slots bound in
+		// this recording, the slots the bound pipeline reads, and the index buffer.
+		uint32_t vtx_bound_mask = 0;
+		uint32_t vtx_needed_mask = 0;
+		bool idx_bound = false;
 	};
+	// Every buffer the bound shader reads must be bound, or the GPU reads address 0
+	// and the whole queue faults ("GPU page fault ... Address: 0x0"). Checked at
+	// each draw/dispatch; a draw with a missing buffer is skipped and reported once.
+	bool _draw_resources_ok(CommandBufferInfo *p_cbi, const ShaderInfo *p_shader, UniformSetInfo *const *p_sets, bool p_indexed, bool p_compute);
 
 	struct FenceInfo {
 		DkFence fence = {};
@@ -267,6 +305,16 @@ private:
 		bool is_depth = false;
 		bool owns_memory = true; // false for shared / from-extension textures.
 		uint32_t image_slot = UINT32_MAX; // Image descriptor, allocated lazily (_texture_image_slot).
+		uint32_t storage_slot = UINT32_MAX; // Load/store image descriptor for imageLoad/imageStore (_texture_storage_slot).
+		// Sub-range of a slice view (texture_create_shared_from_slice): which mip
+		// levels / layers of the image this view covers. 0/0 = all (plain textures).
+		// Applied wherever the view becomes a DkImageView (descriptors, render
+		// targets); copy commands add the base to their view-relative indices.
+		uint32_t view_base_mip = 0;
+		uint32_t view_mip_count = 0;
+		uint32_t view_base_layer = 0;
+		uint32_t view_layer_count = 0;
+		DkImageType view_type = DkImageType_None; // None = the image's own type.
 		// Channel swizzle of this texture/view (Godot TextureView), applied in its image descriptor.
 		DkImageSwizzle swizzle[4] = { DkImageSwizzle_Red, DkImageSwizzle_Green, DkImageSwizzle_Blue, DkImageSwizzle_Alpha };
 		int godot_swizzle[4] = { 0, 0, 0, 0 }; // TEMP: raw Godot values for logging.
@@ -336,6 +384,7 @@ private:
 	bool _live_report(const void *p_obj, const char *p_what, const String &p_ctx); // Logs; returns false.
 	void _defer_slot_release(bool p_is_image, uint32_t p_slot);
 	uint32_t _texture_image_slot(TextureInfo *p_tex);
+	uint32_t _texture_storage_slot(TextureInfo *p_tex);
 	uint32_t _sampler_slot(SamplerInfo *p_smp);
 	static const BoundUniform *_find_bound_uniform(UniformSetInfo *const *p_sets, uint32_t p_set, uint32_t p_binding);
 	void _resolve_textures(CommandBufferInfo *p_cbi, ShaderInfo *p_shader, UniformSetInfo *const *p_sets);
@@ -426,6 +475,55 @@ private:
 	uint32_t dbg_sum_draws_skipped = 0;
 	uint32_t dbg_sum_dispatches = 0;
 	uint32_t dbg_sum_dispatches_skipped = 0;
+	// DEKO3D_PROFILE=1 (release too): per-period timing, see _prof_present().
+	uint64_t prof_period_start_us = 0;
+	uint64_t prof_fence_wait_us = 0; // CPU blocked in fence_wait (waiting for the GPU).
+	uint64_t prof_acquire_us = 0; // CPU blocked acquiring a swapchain image.
+	uint64_t prof_submit_us = 0; // command_queue_execute_and_present (submit + present).
+	uint64_t prof_record_us = 0; // command_buffer_begin -> command_buffer_end (recording).
+	uint64_t prof_cb_begin_us = 0;
+	uint32_t prof_barriers = 0;
+	uint32_t prof_set_binds = 0;
+	uint32_t prof_tex_resolves = 0;
+	uint32_t prof_pipeline_binds = 0;
+	uint32_t prof_passes = 0;
+	// GPU busy time per frame (DEKO3D_PROFILE): a timestamp at the start and the
+	// end of every recorded command buffer, in a ring of slot pairs. A slot is
+	// read back when it comes round again (long after the GPU finished it).
+	static constexpr uint32_t PROF_GPU_SLOTS = 256;
+	dk::MemBlock prof_gpu_mem;
+	uint32_t prof_gpu_next = 0;
+	uint64_t prof_gpu_ticks = 0; // Summed (end - start) of harvested slots this period.
+	uint32_t prof_gpu_buffers = 0;
+	static bool _prof_enabled();
+	void _prof_gpu_begin(CommandBufferInfo *p_cbi);
+	void _prof_gpu_end(CommandBufferInfo *p_cbi);
+	// GPU timing of one frame per profile period: a timestamp at the start and end
+	// of every render pass (DkCounter_Timestamp, 16 bytes per report).
+	static constexpr uint32_t PROF_MAX_PASSES = 256;
+	dk::MemBlock prof_ts_mem;
+	bool prof_capture_next = false; // Set at a report; the next recorded frame is timed.
+	bool prof_capturing = false; // The frame being recorded writes timestamps.
+	struct ProfPass {
+		int w = 0, h = 0, colors = 0, fmt0 = -1;
+		bool depth = false, swapchain = false;
+		uint32_t draws_start = 0, draws = 0;
+	};
+	LocalVector<ProfPass> prof_pass_list;
+	// Per-draw timing in the capture frame (each draw fenced by full barriers).
+	static constexpr uint32_t PROF_MAX_DRAWS = 1024;
+	struct ProfDraw {
+		String shader;
+		uint32_t count = 0, instances = 0, pass = 0;
+		bool indexed = false;
+	};
+	LocalVector<ProfDraw> prof_draw_list;
+	void _prof_draw_begin(CommandBufferInfo *p_cbi);
+	void _prof_draw_end(CommandBufferInfo *p_cbi, uint32_t p_count, uint32_t p_instances, bool p_indexed);
+	void _prof_timestamp(DkCmdBuf p_cmd, uint32_t p_index);
+	void _prof_gpu_report(dk::Queue &p_queue);
+	uint32_t prof_frames = 0;
+	void _prof_present();
 	HashMap<uint64_t, uint32_t> dbg_sum_pass_sizes; // (w << 32 | h) -> count
 	int dbg_mem_logs = 0; // TEMP GPU memory create/free/destroy trace.
 	int64_t dbg_mem_total = 0; // TEMP memory accounting (see _dbg_mem_account).
@@ -488,6 +586,22 @@ private:
 		uint32_t vertex_id_location = UINT32_MAX; // Vertex-ID input location (baker-chosen), or none.
 		String name; // Shader name from the container (diagnostics).
 		bool valid = false;
+		// Per-pipeline specialization (see _specialize_pipeline): each stage's GLSL
+		// with spec constants as SPIRV_CROSS_CONSTANT_ID_N macros (empty if the stage
+		// has none / the bake didn't store it), parallel to stages, and the GLSL type
+		// of each constant_id ("bool", "int", "uint", "float").
+		LocalVector<CharString> spec_glsl;
+		HashMap<uint32_t, String> spec_types;
+		uint64_t spec_glsl_hash = 0; // Hash of all stages' GLSL (part of the cache key).
+		// Compiled specializations, keyed by their #define block; shared by every
+		// pipeline with the same values, freed with the shader.
+		struct SpecVariant {
+			LocalVector<dk::Shader> stages; // Parallel to ShaderInfo::stages.
+			LocalVector<GpuAlloc> code_blocks; // Only the stages compiled for this variant.
+			bool ok = false; // false: compile failed, pipelines use the base stages.
+		};
+		HashMap<String, SpecVariant *> spec_variants;
+		Mutex spec_mutex;
 	};
 
 	// Builds the shared flat per-type binding map from a shader's reflection.
@@ -511,7 +625,12 @@ private:
 		uint32_t blend_count = 0;
 		DkPrimitive primitive = DkPrimitive_Triangles;
 		DkGpuAddr spec_addr = 0; // This pipeline's spec-constant block (see SPEC_CONSTANT_UBO_BINDING).
+		// Stages specialized for this pipeline's constant values (owned by the
+		// shader's spec_variants); bound instead of shader->stages when set.
+		const LocalVector<dk::Shader> *spec_stages = nullptr;
 	};
+	static constexpr uint32_t SPEC_GLSL_MAGIC = 0x4C474B44; // "DKGL": baker's specializable-GLSL trailer.
+	void _specialize_pipeline(PipelineInfo *p_pipeline, VectorView<PipelineSpecializationConstant> p_constants);
 
 	// Loads one DKSH module (control + code) into a dk::Shader, allocating a GPU
 	// code block. Returns false on a bad/again-unbaked (non-DKSH) blob.

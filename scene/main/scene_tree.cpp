@@ -852,23 +852,40 @@ void SceneTree::process_tweens(double p_delta, bool p_physics) {
 	}
 }
 
+#ifdef HORIZON_ENABLED
+extern "C" bool switch_exit_requested(void); // platform/switch/switch_exit.c
+extern "C" void godot_switch_exit_trace(const char *p_msg);
+#define SWITCH_EXIT_STEP(m_msg)              \
+	if (switch_exit_requested()) {           \
+		godot_switch_exit_trace(m_msg);      \
+	}
+#else
+#define SWITCH_EXIT_STEP(m_msg)
+#endif
+
 void SceneTree::finalize() {
+	SWITCH_EXIT_STEP("SceneTree::finalize: flushing the delete queue");
 	_flush_delete_queue();
 
 	_flush_ugc();
 
 	if (root) {
+		SWITCH_EXIT_STEP("SceneTree::finalize: root leaving the tree (_exit_tree)");
 		root->_set_tree(nullptr);
 		root->_propagate_after_exit_tree();
+		SWITCH_EXIT_STEP("SceneTree::finalize: deleting the root (all nodes)");
 		memdelete(root); //delete root
 		root = nullptr;
 
 		// In case deletion of some objects was queued when destructing the `root`.
 		// E.g. if `queue_free()` was called for some node outside the tree when handling NOTIFICATION_PREDELETE for some node in the tree.
+		SWITCH_EXIT_STEP("SceneTree::finalize: root deleted, flushing the delete queue");
 		_flush_delete_queue();
 	}
 
+	SWITCH_EXIT_STEP("SceneTree::finalize: MainLoop::finalize");
 	MainLoop::finalize();
+	SWITCH_EXIT_STEP("SceneTree::finalize: timers and tweens");
 
 	// Cleanup timers.
 	for (Ref<SceneTreeTimer> &timer : timers) {

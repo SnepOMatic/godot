@@ -121,6 +121,10 @@ class RotatedFileLogger : public Logger {
 
 public:
 	explicit RotatedFileLogger(const String &p_base_path, int p_max_files = 10);
+#ifdef HORIZON_ENABLED
+	~RotatedFileLogger();
+	void flush_now(); // [Switch fork] See switch_log_flush().
+#endif
 
 	virtual void logv(const char *p_format, va_list p_list, bool p_err) override _PRINTF_FORMAT_ATTRIBUTE_2_0;
 };

@@ -4,16 +4,22 @@
 
 #include "os_switch.h"
 
+#include <dirent.h>
+#include <malloc.h>
 #include <netinet/in.h>
 #include <stdio.h>
 
 #include "core/config/project_settings.h"
 #include "core/os/main_loop.h"
+#include "core/string/print_string.h"
 #include "main/main.h"
+#include "scene/main/scene_tree.h"
+#include "scene/main/window.h"
 #include "servers/display/display_server.h"
 #include "switch_wrapper.h"
 
 #include "display_server_switch.h"
+#include "switch_dotnet.h"
 
 extern "C" struct in_addr __nxlink_host;
 
@@ -55,6 +61,60 @@ void OS_Switch::set_reported_os_name(const String &p_name) {
 	reported_os_name = p_name;
 }
 
+// --- Fallback fonts (see os_switch.h) ---
+// User fonts first, so a dropped-in font wins over the bundled one; within a
+// folder, alphabetical. Scanned once: the list is fixed for the session.
+static const Vector<String> &switch_fallback_fonts() {
+	static const Vector<String> fonts = []() {
+		Vector<String> list;
+		const char *const dirs[] = { "sdmc:/godot/fonts/", "romfs:/fonts/" };
+		for (const char *dir : dirs) {
+			Vector<String> found;
+			DIR *d = opendir(dir);
+			if (!d) {
+				continue;
+			}
+			while (struct dirent *e = readdir(d)) {
+				const String name = String::utf8(e->d_name);
+				const String ext = name.get_extension().to_lower();
+				if (ext == "ttf" || ext == "otf" || ext == "ttc" || ext == "otc") {
+					found.push_back(String(dir) + name);
+				}
+			}
+			closedir(d);
+			found.sort();
+			list.append_array(found);
+		}
+		print_line(vformat("Switch: %d fallback font(s)%s%s", list.size(), list.is_empty() ? "" : ": ", String(", ").join(list)));
+		return list;
+	}();
+	return fonts;
+}
+
+Vector<String> OS_Switch::get_system_fonts() const {
+	Vector<String> names;
+	for (const String &path : switch_fallback_fonts()) {
+		names.push_back(path.get_file().get_basename());
+	}
+	return names;
+}
+
+String OS_Switch::get_system_font_path(const String &p_font_name, int p_weight, int p_stretch, bool p_italic) const {
+	// Match "DejaVu Sans" to DejaVuSans.ttf: compare without spaces/dashes.
+	const String want = p_font_name.replace(" ", "").replace("-", "").to_lower();
+	for (const String &path : switch_fallback_fonts()) {
+		if (path.get_file().get_basename().replace(" ", "").replace("-", "").to_lower() == want) {
+			return path;
+		}
+	}
+	return String();
+}
+
+Vector<String> OS_Switch::get_system_font_path_for_text(const String &p_font_name, const String &p_text, const String &p_locale, const String &p_script, int p_weight, int p_stretch, bool p_italic) const {
+	// The text server loads each candidate and keeps the first that has the glyph.
+	return switch_fallback_fonts();
+}
+
 String OS_Switch::get_distribution_name() const {
 	return "Horizon";
 }
@@ -85,15 +145,41 @@ Error OS_Switch::get_entropy(uint8_t *r_buffer, int p_bytes) {
 	return OK;
 }
 
+#ifdef SWITCH_DOTNET_ENABLED
+// Stand-in handle for the statically linked .NET runtime (see switch_dotnet.cpp).
+static char switch_dotnet_runtime_handle;
+#endif
+
 Error OS_Switch::open_dynamic_library(const String &p_path, void *&p_library_handle, GDExtensionData *p_data) {
+#ifdef SWITCH_DOTNET_ENABLED
+	if (p_path == SWITCH_DOTNET_RUNTIME_NAME) {
+		p_library_handle = &switch_dotnet_runtime_handle;
+		return OK;
+	}
+#endif
 	return ERR_UNAVAILABLE;
 }
 
 Error OS_Switch::close_dynamic_library(void *p_library_handle) {
+#ifdef SWITCH_DOTNET_ENABLED
+	if (p_library_handle == &switch_dotnet_runtime_handle) {
+		return OK;
+	}
+#endif
 	return ERR_UNAVAILABLE;
 }
 
 Error OS_Switch::get_dynamic_library_symbol_handle(void *p_library_handle, const String &p_name, void *&p_symbol_handle, bool p_optional) {
+#ifdef SWITCH_DOTNET_ENABLED
+	if (p_library_handle == &switch_dotnet_runtime_handle) {
+		p_symbol_handle = switch_dotnet_symbol(p_name);
+		if (p_symbol_handle) {
+			return OK;
+		}
+		ERR_FAIL_COND_V_MSG(!p_optional, ERR_CANT_RESOLVE, ".NET runtime symbol not linked: " + p_name);
+		return ERR_CANT_RESOLVE;
+	}
+#endif
 	return ERR_UNAVAILABLE;
 }
 
@@ -173,6 +259,14 @@ String OS_Switch::get_user_data_dir(const String &p_user_dir) const {
 	return get_data_path().path_join(p_user_dir);
 }
 
+extern "C" bool switch_exit_requested(void); // switch_exit.c
+extern "C" bool switch_exit_main_loop(void);
+extern "C" void godot_switch_exit_trace(const char *p_msg); // sdmc:/godot/exit_trace.txt
+extern "C" void switch_exit_finish(void); // switch_exit.c: unlocks exit
+extern "C" void switch_log_flush(void); // core/io/logger.cpp
+extern "C" void deko3d_wait_idle_for_exit(void) __attribute__((weak)); // deko3d driver (absent in GL-only builds)
+void switch_clocks_shutdown(); // godot_switch.cpp (switch_clocks.h)
+
 void OS_Switch::run() {
 	if (!main_loop) {
 		return;
@@ -180,14 +274,76 @@ void OS_Switch::run() {
 
 	main_loop->initialize();
 
-	while (appletMainLoop()) {
+	uint64_t mem_report_next = 0;
+	while (switch_exit_main_loop()) {
+		// Memory line every 10 s: the heap also backs every deko3d memblock (GPU
+		// memory), so a leak anywhere shows here before an out-of-memory abort.
+		const uint64_t now = get_ticks_msec();
+		if (now >= mem_report_next) {
+			mem_report_next = now + 10000;
+			extern char *fake_heap_start;
+			extern char *fake_heap_end;
+			const struct mallinfo mi = mallinfo();
+			const uint64_t heap_total = (uint64_t)(fake_heap_end - fake_heap_start);
+			const uint64_t untouched = heap_total > (uint64_t)mi.arena ? heap_total - (uint64_t)mi.arena : 0;
+			print_line(vformat("Switch mem: in use %d MB, free %d MB (%d MB never used) of %d MB heap; Godot static %d MB",
+					(int64_t)((uint64_t)mi.uordblks >> 20), (int64_t)(((uint64_t)mi.fordblks + untouched) >> 20), (int64_t)(untouched >> 20),
+					(int64_t)(heap_total >> 20), (int64_t)(Memory::get_mem_usage() >> 20)));
+		}
+
+		if (forced_render_scale > 0.0f || forced_msaa_3d >= 0 || forced_screen_space_aa >= 0) {
+			SceneTree *tree = SceneTree::get_singleton();
+			Window *root = tree ? tree->get_root() : nullptr;
+			if (root) {
+				if (forced_render_scale > 0.0f && root->get_scaling_3d_scale() != forced_render_scale) {
+					root->set_scaling_3d_scale(forced_render_scale);
+				}
+				if (forced_msaa_3d >= 0 && (int)root->get_msaa_3d() != forced_msaa_3d) {
+					root->set_msaa_3d((Viewport::MSAA)forced_msaa_3d);
+				}
+				if (forced_screen_space_aa >= 0 && (int)root->get_screen_space_aa() != forced_screen_space_aa) {
+					root->set_screen_space_aa((Viewport::ScreenSpaceAA)forced_screen_space_aa);
+				}
+			}
+		}
 		DisplayServer::get_singleton()->process_events();
 		if (Main::iteration()) {
 			break;
 		}
 	}
 
+	if (switch_exit_requested()) {
+		// HOME -> Close: the game gets its close request (save, etc.), then the
+		// normal shutdown. Horizon waits (exit is locked) until switch_exit_finish.
+		print_line("Switch: closed from the HOME menu, shutting down.");
+		godot_switch_exit_trace("main loop left; sending the close request");
+		DisplayServer *ds = DisplayServer::get_singleton();
+		if (ds && ds->get_name() == "Switch") { // Not the headless one.
+			static_cast<DisplayServerSwitch *>(ds)->send_close_request();
+		}
+		// Fast exit. The full teardown (SceneTree::finalize deleting every node,
+		// then Main::cleanup freeing every GPU resource) took longer than Horizon
+		// waits for a closing app (Disc Golf City: "The software was closed
+		// because an error occurred" after a long spinner). Horizon reclaims all
+		// of the process's memory anyway, so after the game has handled its close
+		// request (saves), let the GPU finish, restore the clocks and unlock exit.
+		godot_switch_exit_trace("close request handled; fast exit (GPU idle, unlock)");
+		switch_log_flush();
+		if (deko3d_wait_idle_for_exit) {
+			deko3d_wait_idle_for_exit();
+		}
+		switch_clocks_shutdown();
+		godot_switch_exit_trace("fast exit: GPU idle, closing");
+		switch_exit_finish(); // Horizon ends the process here.
+		for (;;) {
+			svcSleepThread(1000000000ULL);
+		}
+	}
+
 	main_loop->finalize();
+	if (switch_exit_requested()) {
+		godot_switch_exit_trace("main_loop->finalize() done");
+	}
 }
 
 OS_Switch::OS_Switch() {

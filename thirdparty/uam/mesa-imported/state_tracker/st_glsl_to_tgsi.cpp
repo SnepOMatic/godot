@@ -7456,6 +7456,13 @@ st_link_shader(struct gl_context *ctx, struct gl_shader_program *prog)
                                                   PIPE_SHADER_CAP_TGSI_LDEXP_SUPPORTED);*/ // fincs-edit
       unsigned if_threshold = false; /*pscreen->get_shader_param(pscreen, ptarget,
                                                         PIPE_SHADER_CAP_LOWER_IF_THRESHOLD);*/ // fincs-edit
+      {
+         // godot-switch: flatten small ifs into conditional assignments. On
+         // Maxwell every branch and join costs a fixed 13-cycle stall.
+         // Default 8; DEKO3D_UAM_IF_THRESHOLD=0 disables.
+         const char *e = getenv("DEKO3D_UAM_IF_THRESHOLD");
+         if_threshold = (e && *e) ? (unsigned)atoi(e) : 8;
+      }
 
       /* If there are forms of indirect addressing that the driver
        * cannot handle, perform the lowering pass.

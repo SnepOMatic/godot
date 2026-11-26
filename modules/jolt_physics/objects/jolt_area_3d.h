@@ -171,8 +171,13 @@ public:
 	bool has_area_monitor_callback() const { return area_monitor_callback.is_valid(); }
 	void set_area_monitor_callback(const Callable &p_callback);
 
-	bool is_monitoring_bodies() const { return has_body_monitor_callback(); }
-	bool is_monitoring_areas() const { return has_area_monitor_callback(); }
+	// [Switch fork] Asked for every sensor contact on the physics worker threads:
+	// is_valid() resolves the callable's object through ObjectDB (a spin lock
+	// all workers contend on: 46% of Disc Golf City's frame). Whether a callback
+	// is set at all is enough here; _flush_events still checks is_valid() on the
+	// main thread before reporting anything.
+	bool is_monitoring_bodies() const { return !body_monitor_callback.is_null(); }
+	bool is_monitoring_areas() const { return !area_monitor_callback.is_null(); }
 	bool is_monitoring() const { return is_monitoring_bodies() || is_monitoring_areas(); }
 
 	bool is_monitorable() const { return monitorable; }

@@ -31,6 +31,8 @@
 #pragma once
 
 #include "core/math/audio_frame.h"
+#include "core/os/mutex.h"
+#include "core/templates/hash_map.h"
 #include "core/templates/safe_list.h"
 #include "core/variant/variant.h"
 #include "servers/audio/audio_effect.h"
@@ -333,7 +335,12 @@ private:
 	void _mix_step_for_channel(AudioFrame *p_out_buf, AudioFrame *p_source_buf, AudioFrame p_vol_start, AudioFrame p_vol_final, float p_attenuation_filter_cutoff_hz, float p_highshelf_gain, AudioFilterSW::Processor *p_processor_l, AudioFilterSW::Processor *p_processor_r);
 
 	// Should only be called on the main thread.
-	AudioStreamPlaybackListNode *_find_playback_list_node(Ref<AudioStreamPlayback> p_playback);
+	AudioStreamPlaybackListNode *_find_playback_list_node(const Ref<AudioStreamPlayback> &p_playback);
+	// [Switch fork] playback -> list node, so the lookups AudioStreamPlayer3D
+	// makes every frame (volumes, panning) don't walk the whole playback list
+	// (6% of Disc Golf City's main thread). Nodes are removed on the audio thread.
+	HashMap<const AudioStreamPlayback *, AudioStreamPlaybackListNode *> playback_lookup;
+	BinaryMutex playback_lookup_mutex;
 
 	struct CallbackItem {
 		AudioCallback callback;

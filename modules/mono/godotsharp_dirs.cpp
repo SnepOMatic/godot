@@ -181,6 +181,30 @@ private:
 #ifdef ANDROID_ENABLED
 		api_assemblies_dir = packed_path;
 		print_verbose(".NET: Android platform detected. Setting api_assemblies_dir directly to pck path: " + api_assemblies_dir);
+#elif defined(HORIZON_ENABLED)
+		// [Switch fork] Games come from other platforms' exports. Android exports
+		// carry the assemblies in the pack (read in place through the preload
+		// hook); desktop exports keep them in data_<name>_<platform>_<arch>/ next
+		// to the executable, which the user copies next to the .pck. Any platform
+		// works: only the game's own IL assemblies are used, the class library and
+		// GodotSharp come from the SD card (platform/switch/switch_dotnet.cpp).
+		api_assemblies_dir = packed_path;
+		if (!DirAccess::exists(packed_path)) {
+			// --main-pack is consumed by Main; platform/switch/godot_switch.cpp
+			// publishes it here.
+			const String pck_dir = OS::get_singleton()->get_environment("GODOT_SWITCH_MAIN_PACK").get_base_dir();
+			Ref<DirAccess> da = pck_dir.is_empty() ? Ref<DirAccess>() : DirAccess::open(pck_dir);
+			if (da.is_valid()) {
+				const String prefix = "data_" + appname_safe + "_";
+				for (const String &d : da->get_directories()) {
+					if (d.begins_with(prefix)) {
+						api_assemblies_dir = pck_dir.path_join(d);
+						break;
+					}
+				}
+			}
+		}
+		print_verbose(".NET: Switch: assemblies from " + api_assemblies_dir);
 #else
 		if (DirAccess::exists(packed_path)) {
 			// The dotnet publish data is packed in the pck/zip.

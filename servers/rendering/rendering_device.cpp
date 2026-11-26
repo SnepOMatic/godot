@@ -3656,6 +3656,25 @@ RID RenderingDevice::framebuffer_create(const Vector<RID> &p_texture_attachments
 		}
 	}
 
+#ifdef HORIZON_ENABLED
+	// [Switch fork] A framebuffer made only of an MSAA *resolve* texture (plus depth)
+	// has nothing to resolve from: the caller wants to render into that texture.
+	// Without this, such a pass fails validation ("resolve attachments (1) must match
+	// color attachments (0)") and every draw into it is lost -- seen with the 3D
+	// render scale below 100% plus MSAA (Disc Golf City: no 3D at all). Use the
+	// resolve textures as the colour attachments instead.
+	if (pass.color_attachments.is_empty() && !pass.resolve_attachments.is_empty()) {
+		static bool s_logged = false;
+		if (!s_logged) {
+			s_logged = true;
+			const Texture *t = texture_owner.get_or_null(p_texture_attachments[pass.resolve_attachments[0]]);
+			print_line(vformat("Switch: framebuffer of only a resolve texture (%dx%d format %d); rendering into it as colour.", t ? (int)t->width : 0, t ? (int)t->height : 0, t ? (int)t->format : -1));
+		}
+		pass.color_attachments = pass.resolve_attachments;
+		pass.resolve_attachments.clear();
+	}
+#endif
+
 	Vector<FramebufferPass> passes;
 	passes.push_back(pass);
 

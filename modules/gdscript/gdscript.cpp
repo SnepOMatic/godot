@@ -54,6 +54,7 @@
 #include "core/config/project_settings.h"
 #include "core/core_constants.h"
 #include "core/io/file_access.h"
+#include "core/io/marshalls.h"
 #include "scene/resources/packed_scene.h"
 #include "scene/scene_string_names.h"
 
@@ -817,11 +818,27 @@ Error GDScript::reload(bool p_keep_state) {
 		err = parser.parse(source, path, false);
 	}
 	if (err) {
+		// [Switch fork] parse_binary() fails without recording a parser error when
+		// the .gdc can't be read at all (bad header, a tokenizer version this
+		// engine doesn't know, failed decompression), so the error list can be
+		// empty here; upstream dereferenced front() regardless and crashed.
+		int err_line = 0;
+		String err_msg;
+		if (!parser.get_errors().is_empty()) {
+			err_line = parser.get_errors().front()->get().start_line;
+			err_msg = parser.get_errors().front()->get().message;
+		} else if (!binary_tokens.is_empty()) {
+			const uint32_t version = binary_tokens.size() >= 8 ? decode_uint32(binary_tokens.ptr() + 4) : 0;
+			err_msg = vformat("Can't read this compiled script (.gdc, tokenizer version %d; this engine reads %d and %d). The game was exported with an incompatible Godot version.",
+					version, GDScriptTokenizerBuffer::TOKENIZER_VERSION_LEGACY_100, GDScriptTokenizerBuffer::TOKENIZER_VERSION);
+		} else {
+			err_msg = "Parsing failed.";
+		}
 		if (EngineDebugger::is_active()) {
-			GDScriptLanguage::get_singleton()->debug_break_parse(_get_debug_path(), parser.get_errors().front()->get().start_line, "Parser Error: " + parser.get_errors().front()->get().message);
+			GDScriptLanguage::get_singleton()->debug_break_parse(_get_debug_path(), err_line, "Parser Error: " + err_msg);
 		}
 		// TODO: Show all error messages.
-		_err_print_error("GDScript::reload", path.is_empty() ? "built-in" : (const char *)path.utf8().get_data(), parser.get_errors().front()->get().start_line, ("Parse Error: " + parser.get_errors().front()->get().message).utf8().get_data(), false, ERR_HANDLER_SCRIPT);
+		_err_print_error("GDScript::reload", path.is_empty() ? "built-in" : (const char *)path.utf8().get_data(), err_line, ("Parse Error: " + err_msg).utf8().get_data(), false, ERR_HANDLER_SCRIPT);
 		reloading = false;
 		return ERR_PARSE_ERROR;
 	}
@@ -830,7 +847,7 @@ Error GDScript::reload(bool p_keep_state) {
 	err = analyzer.analyze();
 
 	if (err) {
-		if (EngineDebugger::is_active()) {
+		if (EngineDebugger::is_active() && !parser.get_errors().is_empty()) {
 			GDScriptLanguage::get_singleton()->debug_break_parse(_get_debug_path(), parser.get_errors().front()->get().start_line, "Parser Error: " + parser.get_errors().front()->get().message);
 		}
 

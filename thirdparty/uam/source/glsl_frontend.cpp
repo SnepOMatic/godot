@@ -265,6 +265,14 @@ initialize_context(struct gl_context *ctx, gl_api api)
 		pc->MediumInt = pc->HighInt = pc->LowInt;
 		options->MaxIfDepth = 16;
 		options->EmitNoIndirectOutput = sh == PIPE_SHADER_FRAGMENT ? GL_TRUE : GL_FALSE;
+		{
+			// godot-switch experiment: dynamically indexed temporary arrays (e.g.
+			// Godot's float shadows[8]) otherwise live in local memory (scratch).
+			// Default on (small arrays only, see lower_variable_index_to_cond_assign);
+			// DEKO3D_UAM_NO_INDIRECT_TEMP=0 disables.
+			const char *e = getenv("DEKO3D_UAM_NO_INDIRECT_TEMP");
+			options->EmitNoIndirectTemp = (e && *e == '0') ? GL_FALSE : GL_TRUE;
+		}
 		options->MaxUnrollIterations = 16384;
 		options->LowerCombinedClipCullDistance = GL_TRUE;
 		options->LowerBufferInterfaceBlocks = GL_TRUE;

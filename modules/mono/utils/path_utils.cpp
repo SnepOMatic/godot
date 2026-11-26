@@ -147,6 +147,9 @@ String realpath(const String &p_path) {
 	}
 
 	return result.simplify_path();
+#elif defined(HORIZON_ENABLED)
+	// [Switch fork] No symlinks on the SD card; newlib has no realpath().
+	return p_path.simplify_path();
 #elif defined(UNIX_ENABLED)
 	char *resolved_path = ::realpath(p_path.utf8().get_data(), nullptr);
 

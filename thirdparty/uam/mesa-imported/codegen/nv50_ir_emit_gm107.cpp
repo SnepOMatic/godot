@@ -23,6 +23,14 @@
  */
 
 #include "codegen/nv50_ir_target_gm107.h"
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+#include <limits.h>
+#include <algorithm>
+#include <map>
+#include <set>
+#include <vector>
 
 //#define GM107_DEBUG_SCHED_DATA
 
@@ -3988,6 +3996,17 @@ SchedDataCalculatorGM107::setReuseFlag(Instruction *insn)
 
    if (!targ->isReuseSupported(insn))
       return;
+   // [Switch fork] Diagnosis: DEKO3D_UAM_NO_REUSE=1 never sets operand-reuse
+   // cache flags, to test them as the source of wrong operand values.
+   {
+      static int noReuse = -1;
+      if (noReuse < 0) {
+         const char *v = getenv("DEKO3D_UAM_NO_REUSE");
+         noReuse = (v && atoi(v) != 0) ? 1 : 0;
+      }
+      if (noReuse)
+         return;
+   }
 
    for (int d = 0; insn->defExists(d); ++d) {
       const Value *def = insn->def(d).rep();
@@ -4008,17 +4027,46 @@ SchedDataCalculatorGM107::setReuseFlag(Instruction *insn)
          continue;
       if (!next->srcExists(s) || next->src(s).getFile() != FILE_GPR)
          continue;
-      if (src->reg.data.id != next->getSrc(s)->reg.data.id)
+      if (src->reg.data.id != next->src(s).rep()->reg.data.id)
          continue;
       assert(s < 4);
       emitReuse(insn, s);
    }
 }
 
+// [Switch fork] The register an operand really lives in is its representative's
+// (rep(), what the emitter encodes). A value's own reg.data.id can be stale after
+// register allocation (members of a join set whose representative was re-homed
+// by resolveSplitsAndMerges), so the scheduler tracked the wrong register and
+// let instructions read results that were not ready yet (wrong colour channels,
+// stale addresses -> GPU faults). DEKO3D_UAM_OLD_SCHED_IDS=1 restores the old
+// behaviour for comparison.
+static inline bool
+uamWarEnabled()
+{
+   static int off = -1;
+   if (off < 0) {
+      const char *e = getenv("DEKO3D_UAM_NO_WAR");
+      off = (e && atoi(e) != 0) ? 1 : 0;
+   }
+   return !off;
+}
+
+static inline int
+uamSchedRegId(const Value *v)
+{
+   static int old = -1;
+   if (old < 0) {
+      const char *e = getenv("DEKO3D_UAM_OLD_SCHED_IDS");
+      old = (e && atoi(e) != 0) ? 1 : 0;
+   }
+   return (old || !v->rep()) ? v->reg.data.id : v->rep()->reg.data.id;
+}
+
 void
 SchedDataCalculatorGM107::recordWr(const Value *v, int cycle, int ready)
 {
-   int a = v->reg.data.id, b;
+   int a = uamSchedRegId(v), b;
 
    switch (v->reg.file) {
    case FILE_GPR:
@@ -4042,7 +4090,7 @@ SchedDataCalculatorGM107::recordWr(const Value *v, int cycle, int ready)
 void
 SchedDataCalculatorGM107::checkRd(const Value *v, int cycle, int &delay) const
 {
-   int a = v->reg.data.id, b;
+   int a = uamSchedRegId(v), b;
    int ready = cycle;
 
    switch (v->reg.file) {
@@ -4072,12 +4120,126 @@ SchedDataCalculatorGM107::commitInsn(const Instruction *insn, int cycle)
    for (int d = 0; insn->defExists(d); ++d)
       recordWr(insn->getDef(d), cycle, ready);
 
+   // [Switch fork] Write-after-read hazards. Some fixed-latency instructions
+   // (ABS, NEG, SAT, CEIL, FLOOR, TRUNC, CVT...) only read their sources a few
+   // cycles after being issued (TargetGM107::getReadLatency, which upstream
+   // left as a TODO). A later instruction that reuses one of those source
+   // registers as its destination could overwrite it first, so the earlier
+   // instruction computed from the wrong value (seen as wrong colour channels
+   // that moved with code layout, and stale addresses -> GPU faults). Record
+   // until when each source register must not be overwritten; calcDelay()
+   // holds back writers. DEKO3D_UAM_NO_WAR=1 disables this for comparison.
+   if (uamWarEnabled()) {
+      const int rl = targ->getReadLatency(insn);
+      if (rl > 0) {
+         for (int s = 0; insn->srcExists(s); ++s) {
+            const Value *v = insn->getSrc(s);
+            if (v->reg.file != FILE_GPR)
+               continue;
+            const int a = uamSchedRegId(v);
+            if (a < 0 || a >= 255)
+               continue;
+            const int b = MIN2(a + (int)v->reg.size / 4, 255);
+            for (int r = a; r < b; ++r)
+               score->wr.r[r] = MAX2(score->wr.r[r], cycle + rl);
+         }
+      }
+   }
+
 #ifdef GM107_DEBUG_SCHED_DATA
    score->print(cycle);
 #endif
 }
 
 #define GM107_MIN_ISSUE_DELAY 0x1
+
+// [Switch fork] DEKO3D_UAM_MIN6 (see SchedDataCalculatorGM107::setDelay).
+extern const char *operationStr[OP_LAST + 1];
+
+static bool
+uamMin6Op(operation op)
+{
+   static const char *list = (const char *)-1;
+   if (list == (const char *)-1)
+      list = getenv("DEKO3D_UAM_MIN6");
+   if (!list || !*list || op < 0 || op > OP_LAST || !operationStr[op])
+      return false;
+   if (!strcmp(list, "all"))
+      return true;
+   char name[32];
+   snprintf(name, sizeof name, "%s", operationStr[op]);
+   for (char *c = name; *c; ++c)
+      if (*c == ' ')
+         *c = '_';
+   const size_t n = strlen(name);
+   for (const char *p = list; (p = strstr(p, name)); p += n) {
+      const bool start = (p == list) || p[-1] == ',';
+      const bool end = p[n] == '\0' || p[n] == ',';
+      if (start && end)
+         return true;
+   }
+   return false;
+}
+
+// [Switch fork] DEKO3D_UAM_MIN_N=<1..15>: stall count DEKO3D_UAM_MIN6 (and
+// SAFE_SCHED 5/6/7) enforce instead of 6, to measure how many cycles the
+// hazard needs.
+static int
+uamMinN()
+{
+   static int n = -1;
+   if (n < 0) {
+      const char *e = getenv("DEKO3D_UAM_MIN_N");
+      n = e ? atoi(e) : 6;
+      if (n < 1 || n > 15)
+         n = 6;
+   }
+   return n;
+}
+
+// [Switch fork] DEKO3D_UAM_DIAG_STAGE=vert|frag|comp|geom|tesc|tese: the
+// stall diagnoses (MIN6, SAFE_SCHED 5/6/7) only apply to that shader stage.
+static bool
+uamDiagStageOk(const Instruction *insn)
+{
+   static const char *stage = (const char *)-1;
+   if (stage == (const char *)-1)
+      stage = getenv("DEKO3D_UAM_DIAG_STAGE");
+   if (!stage || !*stage)
+      return true;
+   if (!insn->bb || !insn->bb->getFunction() || !insn->bb->getFunction()->getProgram())
+      return true;
+   const char *name = "?";
+   switch (insn->bb->getFunction()->getProgram()->getType()) {
+   case Program::TYPE_VERTEX: name = "vert"; break;
+   case Program::TYPE_TESSELLATION_CONTROL: name = "tesc"; break;
+   case Program::TYPE_TESSELLATION_EVAL: name = "tese"; break;
+   case Program::TYPE_GEOMETRY: name = "geom"; break;
+   case Program::TYPE_FRAGMENT: name = "frag"; break;
+   case Program::TYPE_COMPUTE: name = "comp"; break;
+   }
+   // Comma-separated list, e.g. "frag,comp".
+   const size_t n = strlen(name);
+   for (const char *p = stage; (p = strstr(p, name)); p += n) {
+      const bool start = (p == stage) || p[-1] == ',';
+      const bool end = p[n] == '\0' || p[n] == ',';
+      if (start && end)
+         return true;
+   }
+   return false;
+}
+
+// [Switch fork] DEKO3D_UAM_SAFE_SCHED (see SchedDataCalculatorGM107::visit).
+static int
+uamSafeSched()
+{
+   static int safe = -1;
+   if (safe < 0) {
+      const char *v = getenv("DEKO3D_UAM_SAFE_SCHED");
+      safe = v ? atoi(v) : 0;
+   }
+   return safe;
+}
 #define GM107_MAX_ISSUE_DELAY 0xf
 
 int
@@ -4088,7 +4250,23 @@ SchedDataCalculatorGM107::calcDelay(const Instruction *insn, int cycle) const
    for (int s = 0; insn->srcExists(s); ++s)
       checkRd(insn->getSrc(s), cycle, delay);
 
-   // TODO: make use of getReadLatency()!
+   // [Switch fork] Don't overwrite a register an earlier instruction has yet
+   // to read (see commitInsn).
+   if (uamWarEnabled()) {
+      for (int d = 0; insn->defExists(d); ++d) {
+         const Value *v = insn->getDef(d);
+         if (v->reg.file != FILE_GPR)
+            continue;
+         const int a = uamSchedRegId(v);
+         if (a < 0 || a >= 255)
+            continue;
+         const int b = MIN2(a + (int)v->reg.size / 4, 255);
+         for (int r = a; r < b; ++r) {
+            if (score->wr.r[r] > cycle)
+               delay = MAX2(delay, score->wr.r[r] - cycle);
+         }
+      }
+   }
 
    return MAX2(delay, ready - cycle);
 }
@@ -4128,7 +4306,50 @@ SchedDataCalculatorGM107::setDelay(Instruction *insn, int delay,
       }
    }
 
-   if (lastDualIssued || !next || delay > 1 || !targ->canDualIssue(insn, next)) {
+   // (All the stall diagnoses below use DEKO3D_UAM_MIN_N cycles, default 6,
+   // and only apply to DEKO3D_UAM_DIAG_STAGE when that is set.)
+   const int minN = uamMinN();
+   const bool diagStage = uamDiagStageOk(insn);
+   // Mode 5: at least 6 stall cycles after every instruction.
+   if (diagStage && uamSafeSched() == 5 && delay < minN)
+      delay = minN;
+   // Mode 6: at least 6 only after instructions that set a dependency barrier
+   // (textures, memory, MUFU...): tests barrier activation lag.
+   // Mode 7: at least 6 only after the others (fixed-latency ALU results).
+   if (diagStage) {
+      const bool sets_bar = (getWrDepBar(insn) & getRdDepBar(insn)) != 7;
+      if ((uamSafeSched() == 6 && sets_bar) || (uamSafeSched() == 7 && !sets_bar)) {
+         if (delay < minN)
+            delay = minN;
+      }
+   }
+   // DEKO3D_UAM_MIN6=<op,op,...>: at least 6 only after the listed operations
+   // (names as printed by nv50_ir, spaces as '_', e.g. "mov,add,set_and"), to
+   // find which instruction type needs it. "all" matches everything.
+   if (diagStage && delay < minN && uamMin6Op(insn->op))
+      delay = minN;
+
+   // [Switch fork] Fragment shaders: at least 2 stall cycles after every
+   // instruction (so also no dual issue). With uam's 1-cycle issue (and dual
+   // issue) some fragment shaders computed wrong values on the Switch: Disc Golf
+   // City lost its red channel / got blue, cyan or green tints that changed with
+   // code layout. A minimum of 2 fixes it (tested; 6 was not needed) and costs
+   // ~0.2 FPS there. Which instruction pair needs it is still unknown, hence the
+   // blanket rule. DEKO3D_UAM_FRAG_MIN2=0 turns it off for comparison.
+   {
+      static int fragMin2 = -1;
+      if (fragMin2 < 0) {
+         const char *e = getenv("DEKO3D_UAM_FRAG_MIN2");
+         fragMin2 = (e && atoi(e) == 0) ? 0 : 1;
+      }
+      if (fragMin2 && delay < 2 && insn->bb && insn->bb->getFunction() &&
+          insn->bb->getFunction()->getProgram() &&
+          insn->bb->getFunction()->getProgram()->getType() == Program::TYPE_FRAGMENT)
+         delay = 2;
+   }
+
+   // Mode 4: never dual-issue.
+   if (lastDualIssued || !next || delay > 1 || uamSafeSched() == 4 || !targ->canDualIssue(insn, next)) {
       delay = CLAMP(delay, GM107_MIN_ISSUE_DELAY, GM107_MAX_ISSUE_DELAY);
       lastDualIssued = false;
    } else {
@@ -4226,25 +4447,26 @@ SchedDataCalculatorGM107::doesInsnWriteTo(const Instruction *insn,
 
    for (int d = 0; insn->defExists(d); ++d) {
       const Value* def = insn->getDef(d);
-      int minGPR = def->reg.data.id;
+      int minGPR = uamSchedRegId(def);
+      const int valId = uamSchedRegId(val);
       int maxGPR = minGPR + def->reg.size / 4 - 1;
 
       if (def->reg.file != val->reg.file)
          continue;
 
       if (def->reg.file == FILE_GPR) {
-         if (val->reg.data.id + val->reg.size / 4 - 1 < minGPR ||
-             val->reg.data.id > maxGPR)
+         if (valId + val->reg.size / 4 - 1 < minGPR ||
+             valId > maxGPR)
             continue;
          return true;
       } else
       if (def->reg.file == FILE_PREDICATE) {
-         if (val->reg.data.id != minGPR)
+         if (valId != minGPR)
             continue;
          return true;
       } else
       if (def->reg.file == FILE_FLAGS) {
-         if (val->reg.data.id != minGPR)
+         if (valId != minGPR)
             continue;
          return true;
       }
@@ -4539,8 +4761,38 @@ SchedDataCalculatorGM107::visit(BasicBlock *bb)
    }
 
    next = (i >= func->bbCount - 1) ? NULL : func->bbArray[i + 1]->getEntry();
-   setDelay(insn, bbDelay, next);
+   setDelay(insn, uamSafeSched() == 8 ? GM107_MAX_ISSUE_DELAY : bbDelay, next);
+   // Mode 8: the last instruction of every block stalls the maximum 15 cycles,
+   // so nothing is still in flight when the next block starts (tests the
+   // cross-block score boards; in-block scheduling is unchanged).
+   if (uamSafeSched() == 8)
+      insn->sched = (insn->sched & ~0xfu) | 0xfu;
    cycle += getStall(insn);
+
+   // [Switch fork] Diagnosis: DEKO3D_UAM_SAFE_SCHED makes the scheduling data
+   // conservative, to find which part of it is wrong:
+   //   1 = every instruction waits for all six dependency barriers AND stalls
+   //       the maximum 15 cycles, with no operand reuse (very slow);
+   //   2 = only the barrier waits (variable-latency results: textures, memory);
+   //   3 = only the 15-cycle stalls (fixed-latency results: ALU);
+   //   4 = no dual issue (setDelay);
+   //   5 = at least 6 stall cycles after every instruction (setDelay);
+   //   6 = ... only after instructions that set a dependency barrier;
+   //   7 = ... only after instructions that don't;
+   //   8 = full stall at the end of every basic block.
+   {
+      const int safe = uamSafeSched();
+      if (safe >= 1 && safe <= 3) {
+         for (Instruction *i = bb->getEntry(); i; i = i->next) {
+            if (safe == 1 || safe == 2)
+               i->sched |= 0x3fu << 11;
+            if (safe == 1 || safe == 3)
+               i->sched = (i->sched & ~0xfu) | 0xfu;
+            if (safe == 1)
+               i->sched &= ~(0xfu << 17); // no operand reuse either
+         }
+      }
+   }
 
    score->rebase(cycle); // common base for initializing out blocks' scores
    return true;
@@ -4550,10 +4802,279 @@ SchedDataCalculatorGM107::visit(BasicBlock *bb)
  * main
  ******************************************************************************/
 
+/*******************************************************************************
+ * [Switch fork] Post-RA list scheduler (default on; DEKO3D_UAM_SCHED=0 disables)
+ *
+ * Upstream codegen emits instructions in IR order; SchedDataCalculatorGM107
+ * then stalls each one until its operands are ready (6 cycles for ALU
+ * results, 13 for predicates). Dependent chains therefore cost the full
+ * latency per instruction (~5 stall cycles/insn in Godot's scene shaders).
+ * This pass reorders each basic block so independent work fills those gaps.
+ *
+ * Registers are already allocated, so dependencies are on physical registers
+ * (GPRs, predicates, flags): read-after-write (weighted by the producer's
+ * latency), write-after-read and write-after-write (order only). Anything with
+ * side effects or ordering requirements (stores, atomics, barriers, flow,
+ * discard, exports, ...) splits the block into regions that nothing crosses.
+ * Priority: longest latency path to the region's end (critical path first),
+ * then original order.
+ ******************************************************************************/
+
+static inline bool
+uamSchedEnabled()
+{
+   static int on = -1;
+   if (on < 0) {
+      // Default on (measured ~9% less GPU time in Disc Golf City); =0 disables.
+      const char *e = getenv("DEKO3D_UAM_SCHED");
+      on = (e && *e == '0') ? 0 : 1;
+   }
+   return on;
+}
+
+class UamListScheduler : public Pass
+{
+public:
+   UamListScheduler(const TargetGM107 *targ) : targ(targ) {}
+
+private:
+   const TargetGM107 *targ;
+
+   struct Node {
+      Instruction *insn;
+      int index;            // original position
+      int prio;             // critical path length
+      int npred;            // unscheduled predecessors
+      int earliest;         // earliest issue cycle
+      std::vector<std::pair<int, int> > succ; // (node, latency)
+   };
+
+   static bool isFence(const Instruction *i)
+   {
+      if (i->fixed || i->join || i->exit || i->terminator || i->asFlow())
+         return true;
+      switch (i->op) {
+      case OP_STORE:
+      case OP_ATOM:
+      case OP_SUSTB:
+      case OP_SUSTP:
+      case OP_SUREDB:
+      case OP_SUREDP:
+      case OP_MEMBAR:
+      case OP_BAR:
+      case OP_EMIT:
+      case OP_RESTART:
+      case OP_TEXBAR:
+      case OP_EXPORT:
+      case OP_CCTL:
+      case OP_DISCARD:
+      case OP_QUADON:
+      case OP_QUADPOP:
+      case OP_SHFL:
+      case OP_VOTE:
+      case OP_RDSV:
+      case OP_PIXLD:
+      case OP_CALL:
+      case OP_RET:
+      case OP_NOP:
+      case OP_PHI:
+      case OP_UNION:
+      case OP_SPLIT:
+      case OP_MERGE:
+         return true;
+      default:
+         return false;
+      }
+   }
+
+   // Registers touched by a value: GPR ids 0..254, predicates 256+, flags 300.
+   static void regsOf(const Value *v, std::vector<int> &out)
+   {
+      if (!v)
+         return;
+      const Value *r = v->rep() ? v->rep() : v;
+      const int id = r->reg.data.id;
+      switch (v->reg.file) {
+      case FILE_GPR: {
+         if (id < 0 || id >= 255)
+            return;
+         const int n = MAX2(1, (int)v->reg.size / 4);
+         for (int k = 0; k < n && id + k < 255; ++k)
+            out.push_back(id + k);
+         break;
+      }
+      case FILE_PREDICATE:
+         if (id >= 0 && id < 7)
+            out.push_back(256 + id);
+         break;
+      case FILE_FLAGS:
+         out.push_back(300);
+         break;
+      default:
+         break;
+      }
+   }
+
+   int rawLatency(const Instruction *p, int reg) const
+   {
+      if (reg >= 256 && reg < 300)
+         return 13; // predicate consumer (see recordWr)
+      if (targ->isBarrierRequired(p)) {
+         switch (targ->getOpClass(p->op)) {
+         case OPCLASS_TEXTURE:
+         case OPCLASS_SURFACE:
+         case OPCLASS_LOAD:
+            return 40; // memory: put as much work as possible behind it
+         default:
+            return 16; // SFU, conversions, integer mul...
+         }
+      }
+      return MAX2(1, targ->getLatency(p));
+   }
+
+   void scheduleRegion(BasicBlock *bb, std::vector<Instruction *> &region, Instruction *before)
+   {
+      const int n = region.size();
+      if (n < 3)
+         return;
+      std::vector<Node> nodes(n);
+      std::map<int, int> lastWriter;               // reg -> node
+      std::map<int, std::vector<int> > readers;    // reg -> nodes since last write
+      for (int i = 0; i < n; ++i) {
+         Node &nd = nodes[i];
+         nd.insn = region[i];
+         nd.index = i;
+         nd.prio = 0;
+         nd.npred = 0;
+         nd.earliest = 0;
+      }
+      std::set<std::pair<int, int> > edges;
+      auto addEdge = [&](int from, int to, int lat) {
+         if (from == to)
+            return;
+         if (!edges.insert(std::make_pair(from, to)).second) {
+            for (auto &s : nodes[from].succ)
+               if (s.first == to)
+                  s.second = MAX2(s.second, lat);
+            return;
+         }
+         nodes[from].succ.push_back(std::make_pair(to, lat));
+         nodes[to].npred++;
+      };
+      for (int i = 0; i < n; ++i) {
+         Instruction *insn = region[i];
+         std::vector<int> srcs, defs;
+         for (int s = 0; insn->srcExists(s); ++s)
+            regsOf(insn->getSrc(s), srcs);
+         for (int d = 0; insn->defExists(d); ++d)
+            regsOf(insn->getDef(d), defs);
+         for (int r : srcs) {
+            auto w = lastWriter.find(r);
+            if (w != lastWriter.end())
+               addEdge(w->second, i, rawLatency(nodes[w->second].insn, r));
+         }
+         for (int r : defs) {
+            auto w = lastWriter.find(r);
+            if (w != lastWriter.end())
+               addEdge(w->second, i, 1); // WAW
+            for (int rd : readers[r])
+               addEdge(rd, i, 1 + MAX2(0, targ->getReadLatency(nodes[rd].insn))); // WAR
+         }
+         for (int r : srcs)
+            readers[r].push_back(i);
+         for (int r : defs) {
+            lastWriter[r] = i;
+            readers[r].clear();
+         }
+      }
+      // Critical path (successors always come later in the original order).
+      // Base priority: the node's own result latency, so long-latency results
+      // with no consumer in this region (compares feeding the branch that ends
+      // the block, loads used by later blocks) still issue early.
+      for (int i = n - 1; i >= 0; --i) {
+         int p = 1;
+         {
+            std::vector<int> defs;
+            for (int d = 0; nodes[i].insn->defExists(d); ++d)
+               regsOf(nodes[i].insn->getDef(d), defs);
+            for (int r : defs)
+               p = MAX2(p, rawLatency(nodes[i].insn, r));
+         }
+         for (auto &s : nodes[i].succ)
+            p = MAX2(p, s.second + nodes[s.first].prio);
+         nodes[i].prio = p;
+      }
+      std::vector<int> ready;
+      for (int i = 0; i < n; ++i)
+         if (nodes[i].npred == 0)
+            ready.push_back(i);
+      std::vector<Instruction *> order;
+      order.reserve(n);
+      int cycle = 0;
+      while (!ready.empty()) {
+         int best = -1;
+         int minEarliest = INT_MAX;
+         for (int idx : ready) {
+            const Node &c = nodes[idx];
+            minEarliest = MIN2(minEarliest, c.earliest);
+            if (c.earliest > cycle)
+               continue;
+            if (best < 0 || c.prio > nodes[best].prio ||
+                (c.prio == nodes[best].prio && c.index < nodes[best].index))
+               best = idx;
+         }
+         if (best < 0) {
+            cycle = minEarliest;
+            continue;
+         }
+         ready.erase(std::find(ready.begin(), ready.end(), best));
+         order.push_back(nodes[best].insn);
+         for (auto &s : nodes[best].succ) {
+            Node &t = nodes[s.first];
+            t.earliest = MAX2(t.earliest, cycle + s.second);
+            if (--t.npred == 0)
+               ready.push_back(s.first);
+         }
+         cycle++;
+      }
+      if ((int)order.size() != n)
+         return; // shouldn't happen; keep the original order
+      for (Instruction *i : region)
+         bb->remove(i);
+      for (Instruction *i : order) {
+         if (before)
+            bb->insertBefore(before, i);
+         else
+            bb->insertTail(i);
+      }
+   }
+
+   virtual bool visit(BasicBlock *bb)
+   {
+      std::vector<Instruction *> region;
+      for (Instruction *i = bb->getEntry(); i; ) {
+         Instruction *next = i->next;
+         if (isFence(i)) {
+            scheduleRegion(bb, region, i);
+            region.clear();
+         } else {
+            region.push_back(i);
+         }
+         i = next;
+      }
+      scheduleRegion(bb, region, NULL);
+      return true;
+   }
+};
+
 void
 CodeEmitterGM107::prepareEmission(Function *func)
 {
    SchedDataCalculatorGM107 sched(targGM107);
+   if (uamSchedEnabled()) {
+      UamListScheduler ls(targGM107);
+      ls.run(func, true, true);
+   }
    CodeEmitter::prepareEmission(func);
    sched.run(func, true, true);
 }

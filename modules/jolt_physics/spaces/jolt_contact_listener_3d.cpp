@@ -404,9 +404,13 @@ bool JoltContactListener3D::_has_shape_shifted(const JoltShapedObject3D &p_objec
 }
 
 void JoltContactListener3D::_evaluate_area_overlap(const JoltArea3D &p_area, const JoltArea3D &p_other_area, const JPH::SubShapeIDPair &p_shape_pair) {
+	// [Switch fork] can_monitor() (callable/ObjectDB checks) only reads state
+	// that doesn't change during the step: evaluate it before taking the
+	// space-wide lock, which every sensor contact of every worker thread needs.
+	const bool can_monitor = p_area.can_monitor(p_other_area);
 	const MutexLock write_lock(write_mutex);
 
-	if (p_area.can_monitor(p_other_area)) {
+	if (can_monitor) {
 		if (!area_overlaps.has(p_shape_pair)) {
 			area_overlaps.insert(p_shape_pair);
 			area_enters.insert(p_shape_pair);
@@ -424,9 +428,13 @@ void JoltContactListener3D::_evaluate_area_overlap(const JoltArea3D &p_area, con
 }
 
 void JoltContactListener3D::_evaluate_area_overlap(const JoltArea3D &p_area, const JoltBody3D &p_body, const JPH::SubShapeIDPair &p_shape_pair) {
+	// [Switch fork] can_monitor() (callable/ObjectDB checks) only reads state
+	// that doesn't change during the step: evaluate it before taking the
+	// space-wide lock, which every sensor contact of every worker thread needs.
+	const bool can_monitor = p_area.can_monitor(p_body);
 	const MutexLock write_lock(write_mutex);
 
-	if (p_area.can_monitor(p_body)) {
+	if (can_monitor) {
 		if (!area_overlaps.has(p_shape_pair)) {
 			area_overlaps.insert(p_shape_pair);
 			area_enters.insert(p_shape_pair);
@@ -444,9 +452,10 @@ void JoltContactListener3D::_evaluate_area_overlap(const JoltArea3D &p_area, con
 }
 
 void JoltContactListener3D::_evaluate_area_overlap(const JoltArea3D &p_area, const JoltSoftBody3D &p_body, const JPH::SubShapeIDPair &p_shape_pair) {
+	const bool can_monitor = p_area.can_monitor(p_body); // Outside the lock (see above).
 	const MutexLock write_lock(write_mutex);
 
-	if (p_area.can_monitor(p_body)) {
+	if (can_monitor) {
 		area_soft_body_overlaps.push_back(p_shape_pair);
 		if (!area_exits.erase(p_shape_pair)) {
 			area_enters.insert(p_shape_pair);

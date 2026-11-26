@@ -423,6 +423,22 @@ public:
           !is_array_or_matrix(deref->array))
          return false;
 
+      // godot-switch: with temporaries lowered (DEKO3D_UAM_NO_INDIRECT_TEMP),
+      // only small arrays (Godot's float shadows[8]) are worth an if-ladder;
+      // bigger ones stay in local memory. Limit: DEKO3D_UAM_NO_INDIRECT_TEMP_MAX
+      // elements (default 8).
+      if (this->lower_temps) {
+         static int maxLen = -1;
+         if (maxLen < 0) {
+            const char *e = getenv("DEKO3D_UAM_NO_INDIRECT_TEMP_MAX");
+            maxLen = (e && *e) ? atoi(e) : 8;
+         }
+         const glsl_type *t = deref->array->type;
+         const unsigned len = t->is_array() ? t->length : t->matrix_columns;
+         if ((int)len > maxLen)
+            return false;
+      }
+
       return this->storage_type_needs_lowering(deref);
    }
 
