@@ -15,6 +15,8 @@
 /**************************************************************************/
 
 #include <pthread.h>
+#include <stdbool.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <switch.h>
 
@@ -29,11 +31,72 @@ typedef struct {
 	int core;
 } GodotSwitchThreadStart;
 
+// ---------------------------------------------------------------------------
+// Stray-thread handling at exit.
+//
+// Threads a game starts and never joins keep running after Main::cleanup(): on
+// the Switch an NRO "exits" by returning to the homebrew loader *inside the same
+// process*, so they're never killed. They then run game/engine code against
+// freed memory -> the app hangs on exit (has to be killed) or takes Atmosphere
+// down with it. Every thread is registered here (by the trampoline), and the
+// ones still alive after cleanup are paused for good before main returns.
+
+#define GODOT_SWITCH_MAX_TRACKED_THREADS 128
+static Mutex _godot_switch_threads_lock;
+static Handle _godot_switch_threads[GODOT_SWITCH_MAX_TRACKED_THREADS];
+
+static void _godot_switch_thread_register(Handle p_handle, bool p_add) {
+	mutexLock(&_godot_switch_threads_lock);
+	for (int i = 0; i < GODOT_SWITCH_MAX_TRACKED_THREADS; i++) {
+		if (p_add ? _godot_switch_threads[i] == 0 : _godot_switch_threads[i] == p_handle) {
+			_godot_switch_threads[i] = p_add ? p_handle : 0;
+			break;
+		}
+	}
+	mutexUnlock(&_godot_switch_threads_lock);
+}
+
+// Pauses every registered thread except the caller. Returns how many.
+int godot_switch_pause_stray_threads(void) {
+	int count = 0;
+	const Handle self = threadGetCurHandle();
+	mutexLock(&_godot_switch_threads_lock);
+	for (int i = 0; i < GODOT_SWITCH_MAX_TRACKED_THREADS; i++) {
+		const Handle h = _godot_switch_threads[i];
+		if (h != 0 && h != self && R_SUCCEEDED(svcSetThreadActivity(h, ThreadActivity_Paused))) {
+			count++;
+		}
+	}
+	mutexUnlock(&_godot_switch_threads_lock);
+	return count;
+}
+
+// Appends a line to sdmc:/godot/exit_trace.txt (plain stdio: works after the
+// engine's loggers are gone). Truncated by the first call of each run.
+void godot_switch_exit_trace(const char *p_msg) {
+	static bool first = true;
+	FILE *f = fopen("sdmc:/godot/exit_trace.txt", first ? "w" : "a");
+	first = false;
+	if (f) {
+		fprintf(f, "%s\n", p_msg);
+		fclose(f);
+	}
+}
+
+// libnx hook: runs after static destructors, just before services are closed.
+void userAppExit(void) {
+	godot_switch_exit_trace("userAppExit: static destructors done, closing services");
+}
+
 static void *_godot_switch_thread_trampoline(void *p_data) {
 	GodotSwitchThreadStart start = *(GodotSwitchThreadStart *)p_data;
 	free(p_data);
 	svcSetThreadCoreMask(CUR_THREAD_HANDLE, start.core, GODOT_SWITCH_CORE_MASK); // Best effort.
-	return start.start_routine(start.arg);
+	const Handle self = threadGetCurHandle();
+	_godot_switch_thread_register(self, true);
+	void *ret = start.start_routine(start.arg);
+	_godot_switch_thread_register(self, false);
+	return ret;
 }
 
 static int _godot_switch_next_core = 0;

@@ -41,8 +41,11 @@ static u64 pad_ids[JOYPADS_MAX] = {
 	(1ull << HidNpadIdType_No8)
 };
 
-// from editor "Project Settings > Input Map"
-static const HidNpadButton pad_mapping[] = {
+bool switch_buttons_by_label = true;
+
+// Godot joypad button index -> Switch button. Positional (SDL-style) layout:
+// the bottom face button (Switch B) is button 0; labels mode swaps A/B and X/Y.
+static HidNpadButton pad_mapping[] = {
 	HidNpadButton_B, HidNpadButton_A, HidNpadButton_Y, HidNpadButton_X,
 	HidNpadButton_L, HidNpadButton_R, HidNpadButton_ZL, HidNpadButton_ZR,
 	HidNpadButton_StickL, HidNpadButton_StickR,
@@ -57,9 +60,16 @@ JoypadSwitch::JoypadSwitch(InputDefault *in) {
 	padConfigureInput(1, HidNpadStyleSet_NpadStandard);
 
 	button_count = sizeof(pad_mapping) / sizeof(*pad_mapping);
+	if (switch_buttons_by_label) {
+		pad_mapping[0] = HidNpadButton_A;
+		pad_mapping[1] = HidNpadButton_B;
+		pad_mapping[2] = HidNpadButton_X;
+		pad_mapping[3] = HidNpadButton_Y;
+	}
 	for (int i = 0; i < JOYPADS_MAX; i++) {
 		padInitializeWithMask(&pads[i], pad_ids[i]);
 	}
+	keymap.load();
 }
 
 JoypadSwitch::~JoypadSwitch() {
@@ -68,6 +78,13 @@ JoypadSwitch::~JoypadSwitch() {
 void JoypadSwitch::process() {
 	for (int index = 0; index < JOYPADS_MAX; index++) {
 		padUpdate(&pads[index]);
+
+		if (index == 0) {
+			keymap.process(input, &pads[0]);
+			if (keymap.is_active() && !keymap.joypad_enabled()) {
+				continue; // Keyboard only for player 1 (keymap "joypad = no").
+			}
+		}
 
 		HidAnalogStickState l_stick = padGetStickPos(&pads[index], 0);
 		HidAnalogStickState r_stick = padGetStickPos(&pads[index], 1);
@@ -81,16 +98,37 @@ void JoypadSwitch::process() {
 		// Buttons
 		u64 buttons_up = padGetButtonsUp(&pads[index]);
 		u64 buttons_down = padGetButtonsDown(&pads[index]);
+		const u64 held = padGetButtons(&pads[index]);
 
-		if (buttons_up != 0 || buttons_down != 0) {
+		// Taps from the previous frame: release them now, so the game saw them
+		// pressed for one whole frame (is_action_just_pressed etc.).
+		const u64 release_now = pending_release[index];
+		pending_release[index] = 0;
+
+		// Pressed and released again between two frames: not in held/down/up.
+		const u64 taps = history[index].seen_since_last(pad_ids[index]) & ~held & ~prev_held[index];
+		prev_held[index] = held;
+
+		if (buttons_up != 0 || buttons_down != 0 || release_now != 0 || taps != 0) {
 			for (int i = 0; i < button_count; i++) {
+				if (release_now & pad_mapping[i]) {
+					input->joy_button(index, i, false);
+				}
 				if (buttons_up & pad_mapping[i]) {
 					input->joy_button(index, i, false);
 				}
-				if (buttons_down & pad_mapping[i]) {
+				if ((buttons_down | taps) & pad_mapping[i]) {
 					input->joy_button(index, i, true);
 				}
 			}
+			pending_release[index] = taps;
 		}
+
+		// ZL/ZR are digital on Switch, but games usually bind the triggers as
+		// axes (JOY_ANALOG_L2/R2 = axis 6/7, Xbox LT/RT): send both forms.
+		// joy_axis() drops unchanged values, so this is cheap every frame.
+		const u64 trig = held | taps;
+		input->joy_axis(index, JOY_ANALOG_L2, (trig & HidNpadButton_ZL) ? 1.0f : 0.0f);
+		input->joy_axis(index, JOY_ANALOG_R2, (trig & HidNpadButton_ZR) ? 1.0f : 0.0f);
 	}
 }

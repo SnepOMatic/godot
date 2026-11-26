@@ -2576,6 +2576,9 @@ void Main::cleanup(bool p_force) {
 	}
 
 	OS::get_singleton()->delete_main_loop();
+#ifdef HORIZON_ENABLED
+	ResourceLoader::switch_clear_keep_alive();
+#endif
 
 	// Storing it for use when restarting as it's being cleared right below.
 	const String execpath = OS::get_singleton()->get_executable_path();

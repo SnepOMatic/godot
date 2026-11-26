@@ -35,6 +35,47 @@
 
 #include <stdio.h>
 
+#ifdef HORIZON_ENABLED
+// Switch: every file read from a .pck used to fopen() the pack on the SD card
+// again, and an open costs several ms over the filesystem service. Games load
+// thousands of small files (icons, sounds, scripts: two pack files each with
+// their .import/.remap), so keep closed pack handles and hand them out again.
+#include "core/os/mutex.h"
+
+uint64_t switch_pack_opens = 0; // Real fopen()s of a pack (profiling).
+uint64_t switch_pack_reuses = 0;
+
+static Mutex _pack_pool_mutex;
+static Map<String, Vector<FileAccess *>> _pack_pool;
+
+static FileAccess *_pack_file_take(const String &p_pack) {
+	{
+		MutexLock lock(_pack_pool_mutex);
+		Map<String, Vector<FileAccess *>>::Element *E = _pack_pool.find(p_pack);
+		if (E && E->get().size()) {
+			FileAccess *f = E->get()[E->get().size() - 1];
+			E->get().resize(E->get().size() - 1);
+			switch_pack_reuses++;
+			return f;
+		}
+	}
+	switch_pack_opens++;
+	return FileAccess::open(p_pack, FileAccess::READ);
+}
+
+static void _pack_file_give(const String &p_pack, FileAccess *p_file) {
+	{
+		MutexLock lock(_pack_pool_mutex);
+		Vector<FileAccess *> &free_list = _pack_pool[p_pack];
+		if (free_list.size() < 8) { // Enough for the loader threads in flight.
+			free_list.push_back(p_file);
+			return;
+		}
+	}
+	memdelete(p_file);
+}
+#endif
+
 Error PackedData::add_pack(const String &p_path, bool p_replace_files, uint64_t p_offset) {
 	for (int i = 0; i < sources.size(); i++) {
 		if (sources[i]->try_open_pack(p_path, p_replace_files, p_offset)) {
@@ -240,6 +281,15 @@ bool PackedSourcePCK::try_open_pack(const String &p_path, bool p_replace_files, 
 		f->seek(probe_pos);
 	}
 
+	struct Entry {
+		String path;
+		uint64_t ofs;
+		uint64_t size;
+		uint8_t md5[16];
+	};
+	Vector<Entry> entries;
+	entries.resize(file_count);
+	uint64_t min_ofs = UINT64_MAX, max_end = 0;
 	for (int i = 0; i < file_count; i++) {
 		uint32_t sl = f->get_32();
 		CharString cs;
@@ -247,15 +297,33 @@ bool PackedSourcePCK::try_open_pack(const String &p_path, bool p_replace_files, 
 		f->get_buffer((uint8_t *)cs.ptr(), sl);
 		cs[sl] = 0;
 
-		String path;
-		path.parse_utf8(cs.ptr());
+		Entry &e = entries.write[i];
+		e.path.parse_utf8(cs.ptr());
+		e.ofs = entries_64bit ? f->get_64() : (uint64_t)f->get_32();
+		e.size = entries_64bit ? f->get_64() : (uint64_t)f->get_32();
+		f->get_buffer(e.md5, 16);
+		min_ofs = MIN(min_ofs, e.ofs);
+		max_end = MAX(max_end, e.ofs + e.size);
+	}
 
-		uint64_t ofs = entries_64bit ? f->get_64() : (uint64_t)f->get_32();
-		uint64_t size = entries_64bit ? f->get_64() : (uint64_t)f->get_32();
-		uint8_t md5[16];
-		f->get_buffer(md5, 16);
-		PackedData::get_singleton()->add_path(p_path, path, ofs + p_offset, size, md5, this, p_replace_files);
-	};
+	// [Switch fork] A pack cut out of a self-contained export (.exe with the pack
+	// appended) keeps offsets relative to the start of the executable: the data
+	// directly follows the directory, but every offset is larger by the exe's size,
+	// and the entries run past the end of the file. If shifting the first file back
+	// to the end of the directory makes everything fit, apply that shift.
+	uint64_t shift = 0;
+	if (p_offset == 0 && file_count > 0) {
+		const uint64_t dir_end = f->get_position();
+		const uint64_t len = f->get_len();
+		if (max_end > len && min_ofs > dir_end && max_end - (min_ofs - dir_end) <= len) {
+			shift = min_ofs - dir_end;
+			print_line(vformat("Pack %s: offsets are relative to an executable it was extracted from; rebasing by %d bytes.", p_path, (int64_t)shift));
+		}
+	}
+	for (int i = 0; i < file_count; i++) {
+		const Entry &e = entries[i];
+		PackedData::get_singleton()->add_path(p_path, e.path, e.ofs - shift + p_offset, e.size, e.md5, this, p_replace_files);
+	}
 
 	f->close();
 	memdelete(f);
@@ -274,11 +342,19 @@ Error FileAccessPack::_open(const String &p_path, int p_mode_flags) {
 }
 
 void FileAccessPack::close() {
+#ifdef HORIZON_ENABLED
+	// Hand the still-open pack handle back to the pool instead of closing it.
+	if (f) {
+		_pack_file_give(pf.pack, f);
+		f = nullptr;
+	}
+#else
 	f->close();
+#endif
 }
 
 bool FileAccessPack::is_open() const {
-	return f->is_open();
+	return f && f->is_open();
 }
 
 void FileAccessPack::seek(uint64_t p_position) {
@@ -369,9 +445,14 @@ bool FileAccessPack::file_exists(const String &p_name) {
 	return false;
 }
 
+
 FileAccessPack::FileAccessPack(const String &p_path, const PackedData::PackedFile &p_file) :
 		pf(p_file),
+#ifdef HORIZON_ENABLED
+		f(_pack_file_take(pf.pack)) {
+#else
 		f(FileAccess::open(pf.pack, FileAccess::READ)) {
+#endif
 	ERR_FAIL_COND_MSG(!f, "Can't open pack-referenced file '" + String(pf.pack) + "'.");
 
 	f->seek(pf.offset);
@@ -381,7 +462,11 @@ FileAccessPack::FileAccessPack(const String &p_path, const PackedData::PackedFil
 
 FileAccessPack::~FileAccessPack() {
 	if (f) {
+#ifdef HORIZON_ENABLED
+		_pack_file_give(pf.pack, f);
+#else
 		memdelete(f);
+#endif
 	}
 }
 

@@ -29,6 +29,7 @@
 /**************************************************************************/
 
 #include "packed_scene.h"
+#include "core/switch_profile.h"
 
 #include "core/core_string_names.h"
 #include "core/engine.h"
@@ -112,6 +113,12 @@ Node *SceneState::instance(GenEditState p_edit_state) const {
 
 	for (int i = 0; i < nc; i++) {
 		const NodeData &n = nd[i];
+#ifdef HORIZON_ENABLED
+		// --switch-profile: report nodes (and their slowest property) over 10 ms.
+		const uint64_t sw_node_t0 = switch_profile_enabled ? OS::get_singleton()->get_ticks_usec() : 0;
+		uint64_t sw_prop_max = 0;
+		int sw_prop_max_name = -1;
+#endif
 
 		Node *parent = nullptr;
 		String old_parent_path;
@@ -272,7 +279,19 @@ Node *SceneState::instance(GenEditState p_edit_state) const {
 						} else if (p_edit_state == GEN_EDIT_STATE_INSTANCE) {
 							value = value.duplicate(true); // Duplicate arrays and dictionaries for the editor
 						}
+#ifdef HORIZON_ENABLED
+						const uint64_t sw_p0 = switch_profile_enabled ? OS::get_singleton()->get_ticks_usec() : 0;
+#endif
 						node->set(snames[nprops[j].name], value, &valid);
+#ifdef HORIZON_ENABLED
+						if (switch_profile_enabled) {
+							const uint64_t d = OS::get_singleton()->get_ticks_usec() - sw_p0;
+							if (d > sw_prop_max) {
+								sw_prop_max = d;
+								sw_prop_max_name = nprops[j].name;
+							}
+						}
+#endif
 					}
 				}
 			}
@@ -331,6 +350,15 @@ Node *SceneState::instance(GenEditState p_edit_state) const {
 		}
 
 		ret_nodes[i] = node;
+#ifdef HORIZON_ENABLED
+		if (switch_profile_enabled && node) {
+			const uint64_t d = OS::get_singleton()->get_ticks_usec() - sw_node_t0;
+			if (d >= 10000) {
+				print_line(vformat("[prof]     node %s (%s): %d ms; slowest property %s %d ms", snames[n.name], node->get_class(), (int)(d / 1000),
+						sw_prop_max_name >= 0 ? String(snames[sw_prop_max_name]) : String("-"), (int)(sw_prop_max / 1000)));
+			}
+		}
+#endif
 
 		if (node && gen_node_path_cache && ret_nodes[0]) {
 			NodePath n2 = ret_nodes[0]->get_path_to(node);
@@ -338,9 +366,20 @@ Node *SceneState::instance(GenEditState p_edit_state) const {
 		}
 	}
 
+#ifdef HORIZON_ENABLED
+	const uint64_t sw_post_t0 = switch_profile_enabled ? OS::get_singleton()->get_ticks_usec() : 0;
+#endif
 	for (Map<Ref<Resource>, Ref<Resource>>::Element *E = resources_local_to_scene.front(); E; E = E->next()) {
 		E->get()->setup_local_to_scene();
 	}
+#ifdef HORIZON_ENABLED
+	if (switch_profile_enabled) {
+		const uint64_t d = OS::get_singleton()->get_ticks_usec() - sw_post_t0;
+		if (d >= 10000) {
+			print_line(vformat("[prof]     setup_local_to_scene (%d resources): %d ms", resources_local_to_scene.size(), (int)(d / 1000)));
+		}
+	}
+#endif
 
 	//do connections
 
@@ -1595,6 +1634,7 @@ Node *PackedScene::instance(GenEditState p_edit_state) const {
 	ERR_FAIL_COND_V_MSG(p_edit_state != GEN_EDIT_STATE_DISABLED, NULL, "Edit state is only for editors, does not work without tools compiled.");
 #endif
 
+	SWITCH_PROFILE_SCOPE("instance", get_path());
 	Node *s = state->instance((SceneState::GenEditState)p_edit_state);
 	if (!s) {
 		return nullptr;

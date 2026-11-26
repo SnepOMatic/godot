@@ -202,6 +202,12 @@ public:
 	static void remove_custom_loaders();
 
 	static void finalize();
+
+#ifdef HORIZON_ENABLED
+	// Keeps recently loaded small textures referenced (resource_loader.cpp).
+	static void _switch_keep_alive(const RES &p_res);
+	static void switch_clear_keep_alive(); // Main::cleanup, after the scene tree.
+#endif
 };
 
 #endif // RESOURCE_LOADER_H

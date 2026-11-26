@@ -6,6 +6,8 @@
 
 #include "rasterizer_storage_deko3d.h"
 
+#include "core/os/os.h"
+
 #include "core/print_string.h"
 #include "core/variant.h"
 
@@ -88,6 +90,8 @@ void RasterizerStorageDeko3d::_texture_alloc_gpu(Texture *p_tex, int p_width, in
 	uint32_t flags = 0;
 	if (p_render_target) {
 		flags = DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine;
+	} else if (p_mipmaps > 1) {
+		flags = DkImageFlags_Usage2DEngine; // GPU mipmap generation (blits).
 	}
 	dk::ImageLayoutMaker{ ctx->get_device() }
 			.setFlags(flags)
@@ -108,12 +112,17 @@ void RasterizerStorageDeko3d::_texture_alloc_gpu(Texture *p_tex, int p_width, in
 	p_tex->active = true;
 }
 
-// Converts to RGBA8 (decompressing VRAM formats) and uploads at (x, y) of mip 0;
-// full-size uploads also fill the mip chain.
+// Converts to RGBA8 (decompressing VRAM formats) and uploads at (x, y) of mip 0.
+// Mipmaps: uploaded as-is when the image has them (imported textures usually
+// do), otherwise generated on the GPU from mip 0 (also after partial updates).
 void RasterizerStorageDeko3d::_texture_upload_image(Texture *p_tex, const Ref<Image> &p_image, int p_x, int p_y) {
 	ERR_FAIL_COND(p_image.is_null() || p_image->empty());
-	Ref<Image> img = p_image->duplicate();
+	const uint64_t t0 = OS::get_singleton()->get_ticks_usec();
+
+	// Only copy the image when it has to be changed (most are RGBA8 already).
+	Ref<Image> img = p_image;
 	if (img->is_compressed()) {
+		img = img->duplicate();
 		if (img->decompress() != OK) {
 			ERR_PRINT_ONCE("deko3d: unsupported compressed texture format; showing magenta.");
 			img.instance();
@@ -122,15 +131,15 @@ void RasterizerStorageDeko3d::_texture_upload_image(Texture *p_tex, const Ref<Im
 		}
 	}
 	if (img->get_format() != Image::FORMAT_RGBA8) {
+		if (img == p_image) {
+			img = img->duplicate();
+		}
 		img->convert(Image::FORMAT_RGBA8);
 	}
 
 	const bool full = p_x == 0 && p_y == 0 && img->get_width() == p_tex->alloc_width && img->get_height() == p_tex->alloc_height;
 	int levels = 1;
-	if (full && p_tex->mipmaps > 1) {
-		if (!img->has_mipmaps()) {
-			img->generate_mipmaps();
-		}
+	if (full && p_tex->mipmaps > 1 && img->has_mipmaps()) {
 		levels = MIN(p_tex->mipmaps, img->get_mipmap_count() + 1);
 	}
 
@@ -145,7 +154,14 @@ void RasterizerStorageDeko3d::_texture_upload_image(Texture *p_tex, const Ref<Im
 		}
 		const uint32_t row_bytes = MAX(1, img->get_width() >> level) * 4;
 		ctx->upload_image(p_tex->image, level, level == 0 ? p_x : 0, level == 0 ? p_y : 0, w, h, r.ptr() + ofs, row_bytes);
+		ctx->stat_texture_bytes += (uint64_t)w * h * 4;
 	}
+	if (p_tex->mipmaps > levels) {
+		// The rest of the chain from mip 0, on the GPU (was CPU generate_mipmaps()).
+		ctx->generate_mipmaps(p_tex->image, p_tex->alloc_width, p_tex->alloc_height, p_tex->mipmaps);
+	}
+	ctx->stat_textures++;
+	ctx->stat_texture_usec += OS::get_singleton()->get_ticks_usec() - t0;
 }
 
 /* ---------------------------------------------------------------------- */

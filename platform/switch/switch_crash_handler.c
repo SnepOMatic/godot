@@ -20,6 +20,8 @@ u32 __nx_exception_ignoredebug = 1;
 u8 __nx_exception_stack[0x8000] __attribute__((aligned(16)));
 u64 __nx_exception_stack_size = sizeof(__nx_exception_stack);
 
+u64 switch_module_base(void);
+
 static u64 _switch_module_base(void) {
 	MemoryInfo info;
 	u32 page_info;
@@ -42,7 +44,10 @@ static int _switch_valid_ptr(u64 p_addr) {
 	return (info.perm & Perm_R) != 0 && info.type != MemType_Unmapped;
 }
 
+void switch_log_flush(void); // os_switch.cpp: write out buffered log lines.
+
 void __libnx_exception_handler(ThreadExceptionDump *p_ctx) {
+	switch_log_flush();
 	FILE *f = fopen("sdmc:/godot/crash.txt", "w");
 	if (!f) {
 		return;
@@ -75,4 +80,9 @@ void __libnx_exception_handler(ThreadExceptionDump *p_ctx) {
 	}
 	fprintf(f, "\n");
 	fclose(f);
+}
+
+// For the startup log line (GDB: add-symbol-file <elf> -o <base>).
+u64 switch_module_base(void) {
+	return _switch_module_base();
 }

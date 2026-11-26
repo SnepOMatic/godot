@@ -23,7 +23,7 @@ Deko3dContext *Deko3dContext::singleton = nullptr;
 static const char *DEKO3D_ERROR_LOG = "sdmc:/godot/deko3d_errors.txt";
 static const char *DEKO3D_SHADER_CACHE_DIR = "sdmc:/godot/shadercache";
 // Bump when the GLSL rewriting or uam changes, to invalidate cached binaries.
-static const char *DEKO3D_SHADER_CACHE_SALT = "godot3-deko3d-1";
+static const char *DEKO3D_SHADER_CACHE_SALT = "godot3-deko3d-2"; // 2: uam fragment min-2-stall rule.
 
 static void _deko3d_debug_cb(void *p_userdata, const char *p_context, DkResult p_result, const char *p_message) {
 	FILE *f = fopen(DEKO3D_ERROR_LOG, "a");
@@ -261,6 +261,14 @@ void Deko3dContext::begin_frame() {
 
 	dkCmdBufBindImageDescriptorSet(f.cmdbuf, image_descriptors.gpu_addr(), MAX_IMAGE_DESCRIPTORS);
 	dkCmdBufBindSamplerDescriptorSet(f.cmdbuf, sampler_descriptors.gpu_addr(), MAX_SAMPLER_DESCRIPTORS);
+	// This frame's ring reuses the GPU addresses of the frame FRAMES ago, and
+	// replaced buffers (skeletons, meshes) reuse freed pool memory. The CPU writes
+	// them uncached, but the GPU may still hold the old contents in its caches —
+	// notably the shader data/uniform (constbuf) cache, which only
+	// DkInvalidateFlags_Shader clears. Without this, draws intermittently read a
+	// previous frame's transforms/materials/bones: stray flat polygons, objects
+	// vanishing for a frame, scrambled skinned meshes.
+	dkCmdBufBarrier(f.cmdbuf, DkBarrier_None, DkInvalidateFlags_Shader | DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors | DkInvalidateFlags_L2Cache);
 	in_frame = true;
 	descriptors_dirty = true;
 	swap_slot = -1;
@@ -278,6 +286,7 @@ void Deko3dContext::end_frame(bool p_present) {
 		f.cmdbuf.clearColor(0, DkColorMask_RGBA, 0.0f, 0.0f, 0.0f, 1.0f);
 	}
 	DkCmdList list = f.cmdbuf.finishList();
+	flush_uploads(); // Textures this frame samples must be on the GPU first.
 	queue.submitCommands(list);
 	queue.signalFence(f.fence);
 	f.fence_pending = true;
@@ -287,6 +296,7 @@ void Deko3dContext::end_frame(bool p_present) {
 	queue.flush();
 	swap_slot = -1;
 	in_frame = false;
+	_report_stats(false);
 }
 
 DkGpuAddr Deko3dContext::ring_alloc(uint32_t p_size, uint32_t p_align, void **r_cpu) {
@@ -311,17 +321,35 @@ dk::Image &Deko3dContext::acquire_screen() {
 /* Uploads                                                                */
 /* ---------------------------------------------------------------------- */
 
+void Deko3dContext::_upload_begin() {
+	if (upload_open) {
+		return;
+	}
+	upload_cmdbuf.clear();
+	upload_cmdbuf.addMemory(upload_cmd_mem.block, upload_cmd_mem.offset, upload_cmd_mem.size);
+	upload_open = true;
+	upload_bytes = 0;
+	upload_ops = 0;
+}
+
 void Deko3dContext::upload_image(dk::Image &p_image, uint32_t p_mip, uint32_t p_x, uint32_t p_y, uint32_t p_w, uint32_t p_h, const uint8_t *p_rgba8, uint32_t p_row_bytes) {
 	const uint32_t tight = p_w * 4;
+	// Keep a batch's staging (and command memory) bounded.
+	if (upload_open && (upload_bytes + tight * p_h > 32 * 1024 * 1024 || upload_ops >= 256)) {
+		flush_uploads();
+	}
 	Deko3dAlloc staging = alloc(DEKO3D_MEM_BUFFER, tight * p_h, 256);
 	ERR_FAIL_COND(!staging.is_valid());
 	uint8_t *dst = staging.cpu_addr();
-	for (uint32_t y = 0; y < p_h; y++) {
-		memcpy(dst + y * tight, p_rgba8 + y * p_row_bytes, tight);
+	if (p_row_bytes == tight) {
+		memcpy(dst, p_rgba8, (size_t)tight * p_h);
+	} else {
+		for (uint32_t y = 0; y < p_h; y++) {
+			memcpy(dst + y * tight, p_rgba8 + y * p_row_bytes, tight);
+		}
 	}
 
-	upload_cmdbuf.clear();
-	upload_cmdbuf.addMemory(upload_cmd_mem.block, upload_cmd_mem.offset, upload_cmd_mem.size);
+	_upload_begin();
 	dk::ImageView view{ p_image };
 	view.setMipLevels(p_mip);
 	DkCopyBuf src = {};
@@ -330,10 +358,75 @@ void Deko3dContext::upload_image(dk::Image &p_image, uint32_t p_mip, uint32_t p_
 	src.imageHeight = 0;
 	DkImageRect rect = { p_x, p_y, 0, p_w, p_h, 1 };
 	dkCmdBufCopyBufferToImage(upload_cmdbuf, &src, &view, &rect, 0);
+	upload_staging.push_back(staging);
+	upload_bytes += tight * p_h;
+	upload_ops++;
+}
+
+void Deko3dContext::generate_mipmaps(dk::Image &p_image, uint32_t p_width, uint32_t p_height, uint32_t p_levels) {
+	if (p_levels < 2) {
+		return;
+	}
+	if (upload_open && upload_ops + p_levels >= 256) {
+		flush_uploads();
+	}
+	_upload_begin();
+	for (uint32_t level = 1; level < p_levels; level++) {
+		// Previous level's copy/blit must land before it is read.
+		dkCmdBufBarrier(upload_cmdbuf, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+		dk::ImageView sv{ p_image };
+		sv.setMipLevels(level - 1);
+		dk::ImageView dv{ p_image };
+		dv.setMipLevels(level);
+		DkImageRect sr = { 0, 0, 0, MAX(1u, p_width >> (level - 1)), MAX(1u, p_height >> (level - 1)), 1 };
+		DkImageRect dr = { 0, 0, 0, MAX(1u, p_width >> level), MAX(1u, p_height >> level), 1 };
+		dkCmdBufBlitImage(upload_cmdbuf, &sv, &sr, &dv, &dr, DkBlitFlag_FilterLinear, 0);
+		upload_ops++;
+	}
+}
+
+void Deko3dContext::flush_uploads() {
+	if (!upload_open) {
+		return;
+	}
+	upload_open = false;
+	const uint64_t t0 = armGetSystemTick();
 	dkCmdBufBarrier(upload_cmdbuf, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
 	queue.submitCommands(upload_cmdbuf.finishList());
-	queue.waitIdle();
-	_release_now(staging);
+	queue.signalFence(upload_fence);
+	queue.flush();
+	upload_fence.wait();
+	for (uint32_t i = 0; i < upload_staging.size(); i++) {
+		_release_now(upload_staging[i]);
+	}
+	upload_staging.clear();
+	stat_texture_usec += armTicksToNs(armGetSystemTick() - t0) / 1000; // GPU copy time.
+}
+
+// modules/webp/image_loader_webp.cpp (weak: the webp module may be disabled).
+extern uint64_t switch_webp_decode_usec __attribute__((weak));
+extern uint32_t switch_webp_decodes __attribute__((weak));
+extern uint64_t switch_webp_decode_bytes __attribute__((weak));
+
+void Deko3dContext::_report_stats(bool p_force) {
+	const uint64_t webp_usec = &switch_webp_decode_usec ? switch_webp_decode_usec : 0;
+	const uint64_t total = stat_texture_usec + stat_compile_usec + stat_cache_usec + webp_usec;
+	if (total == 0 || (!p_force && total < 250000)) {
+		return;
+	}
+	print_line(vformat("deko3d: %d textures (%d MB) uploaded in %d ms; %d shaders compiled in %d ms",
+			(int)stat_textures, (int)(stat_texture_bytes >> 20), (int)(stat_texture_usec / 1000), (int)stat_compiles, (int)(stat_compile_usec / 1000)));
+	print_line(vformat("deko3d: %d shaders loaded from the SD cache in %d ms", (int)stat_cache_loads, (int)(stat_cache_usec / 1000)));
+	if (&switch_webp_decode_usec && switch_webp_decodes) {
+		// CPU time the resource loader spent decoding WebP textures (before upload).
+		print_line(vformat("deko3d: %d WebP images decoded (%d MB) in %d ms", (int)switch_webp_decodes, (int)(switch_webp_decode_bytes >> 20), (int)(switch_webp_decode_usec / 1000)));
+		switch_webp_decode_usec = 0;
+		switch_webp_decodes = 0;
+		switch_webp_decode_bytes = 0;
+	}
+	stat_texture_usec = stat_compile_usec = stat_cache_usec = 0;
+	stat_textures = stat_compiles = stat_cache_loads = 0;
+	stat_texture_bytes = 0;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -400,7 +493,11 @@ bool Deko3dContext::compile_shader(DkStage p_stage, const String &p_glsl, dk::Sh
 	const String path = String(DEKO3D_SHADER_CACHE_DIR) + "/" + key + ".dksh";
 
 	LocalVector<uint8_t> blob;
-	if (!read_file(path, blob)) {
+	const uint64_t tc0 = armGetSystemTick();
+	if (read_file(path, blob)) {
+		stat_cache_loads++;
+		stat_cache_usec += armTicksToNs(armGetSystemTick() - tc0) / 1000;
+	} else {
 		const uint64_t t0 = armGetSystemTick();
 		Deko3dUamResult res = deko3d_uam_compile(uam_stage, src.get_data());
 		const double ms = (double)armTicksToNs(armGetSystemTick() - t0) / 1e6;
@@ -419,6 +516,8 @@ bool Deko3dContext::compile_shader(DkStage p_stage, const String &p_glsl, dk::Sh
 		mkdir("sdmc:/godot", 0777);
 		mkdir(DEKO3D_SHADER_CACHE_DIR, 0777);
 		write_file(path, blob.ptr(), blob.size());
+		stat_compiles++;
+		stat_compile_usec += armTicksToNs(armGetSystemTick() - t0) / 1000;
 	}
 
 	ERR_FAIL_COND_V(blob.size() < sizeof(DkshHeader), false);
@@ -433,6 +532,11 @@ bool Deko3dContext::compile_shader(DkStage p_stage, const String &p_glsl, dk::Sh
 	dk::ShaderMaker maker{ r_code.block, r_code.offset };
 	maker.control = blob.ptr(); // Only read during initialize.
 	dkShaderInitialize(&r_shader, &maker);
+	if (in_frame) {
+		// The code may land in memory a freed shader used; drop stale code
+		// before the draws that follow use it.
+		dkCmdBufBarrier(cmd(), DkBarrier_None, DkInvalidateFlags_Shader);
+	}
 	return true;
 }
 
@@ -483,6 +587,7 @@ Error Deko3dContext::initialize(uint32_t p_width, uint32_t p_height) {
 	}
 	upload_cmd_mem = alloc(DEKO3D_MEM_BUFFER, 64 * 1024, DK_CMDMEM_ALIGNMENT);
 	upload_cmdbuf = dk::CmdBufMaker{ device }.create();
+	upload_fence = dk::Fence{};
 
 	// Swapchain. Present images must not be GPU-compressed (the display reads raw bytes).
 	dk::ImageLayout layout;
@@ -517,6 +622,7 @@ void Deko3dContext::finalize() {
 	if (!device) {
 		return;
 	}
+	flush_uploads();
 	queue.waitIdle();
 	_process_deferred(true);
 	swapchain.destroy();

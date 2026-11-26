@@ -114,6 +114,14 @@ private:
 
 	Deko3dAlloc upload_cmd_mem;
 	dk::CmdBuf upload_cmdbuf;
+	dk::Fence upload_fence;
+	// Batched uploads: copies (and mip blits) are recorded into upload_cmdbuf and
+	// submitted together, instead of one submit + queue-idle wait per mip level.
+	bool upload_open = false;
+	uint32_t upload_bytes = 0;
+	uint32_t upload_ops = 0;
+	LocalVector<Deko3dAlloc> upload_staging;
+	void _upload_begin();
 
 	bool _pool_alloc(Pool &p_pool, uint32_t p_size, uint32_t p_align, uint32_t &r_offset);
 	void _pool_free(Pool &p_pool, uint32_t p_offset, uint32_t p_size);
@@ -157,8 +165,26 @@ public:
 	// Acquires (once per frame) and returns the image to render the final output into.
 	dk::Image &acquire_screen();
 
-	// --- Uploads (synchronous) ---
+	// --- Uploads (batched) ---
+	// Records a copy into the upload batch. Data is copied to staging right away,
+	// so the caller's buffer can go. The batch is submitted (before any frame
+	// that could use the texture) by flush_uploads().
 	void upload_image(dk::Image &p_image, uint32_t p_mip, uint32_t p_x, uint32_t p_y, uint32_t p_w, uint32_t p_h, const uint8_t *p_rgba8, uint32_t p_row_bytes);
+	// Fills mips 1..p_levels-1 from mip 0 on the GPU (2D engine, linear filter).
+	// The image needs DkImageFlags_Usage2DEngine.
+	void generate_mipmaps(dk::Image &p_image, uint32_t p_width, uint32_t p_height, uint32_t p_levels);
+	// Submits pending uploads and waits for them (frees the staging memory).
+	void flush_uploads();
+
+	// --- Load-time stats (printed by end_frame when significant) ---
+	uint64_t stat_texture_usec = 0;
+	uint32_t stat_textures = 0;
+	uint64_t stat_texture_bytes = 0;
+	uint64_t stat_compile_usec = 0;
+	uint32_t stat_compiles = 0;
+	uint32_t stat_cache_loads = 0;
+	uint64_t stat_cache_usec = 0;
+	void _report_stats(bool p_force);
 
 	// --- Shaders ---
 	// Compiles GLSL on device with uam (results cached on the SD card) and loads it.

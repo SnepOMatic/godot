@@ -30,6 +30,8 @@
 
 #include "gdscript_compiler.h"
 
+#include "core/switch_profile.h"
+
 #include "gdscript.h"
 
 bool GDScriptCompiler::_is_class_member_property(CodeGen &codegen, const StringName &p_name) {
@@ -1820,7 +1822,11 @@ Error GDScriptCompiler::_parse_function(GDScript *p_script, const GDScriptParser
 	gdfunc->_call_size = codegen.call_max;
 	gdfunc->name = func_name;
 #ifdef DEBUG_ENABLED
+#ifdef HORIZON_ENABLED
+	if (ScriptDebugger::get_singleton() || switch_profile_enabled) { // --switch-profile names functions too.
+#else
 	if (ScriptDebugger::get_singleton()) {
+#endif
 		String signature;
 		//path
 		if (p_script->get_path() != String()) {

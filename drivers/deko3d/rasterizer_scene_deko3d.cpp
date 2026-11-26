@@ -19,10 +19,10 @@
 
 #include <string.h>
 
-// If 3D meshes come out inside-out (back faces visible) on hardware, flip this:
-// the winding sense after the clip-space Y flip is the one thing that can't be
-// verified without a device.
-#define DEKO3D_SCENE_SWAP_FRONT_FACE 0
+// Winding sense after the clip-space Y flip. Verified on hardware (Paint Gal
+// Adventures title scene): with 0, meshes came out inside-out — back faces drawn,
+// one-sided ground/backdrop meshes culled away entirely — so it's 1.
+#define DEKO3D_SCENE_SWAP_FRONT_FACE 1
 
 static void _store_transform(const Transform &p_mtx, float *p_array) {
 	p_array[0] = p_mtx.basis.elements[0][0];
@@ -618,7 +618,7 @@ bool RasterizerSceneDeko3d::_bind_targets(bool p_clear_depth) {
 		return false;
 	}
 	dk::CmdBuf &cmd = ctx->cmd();
-	dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+	dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_Shader | DkInvalidateFlags_L2Cache);
 
 	DkImageView color_view;
 	dkImageViewDefaults(&color_view, &t->image);

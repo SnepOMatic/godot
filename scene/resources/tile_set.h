@@ -32,6 +32,7 @@
 #define TILE_SET_H
 
 #include "core/array.h"
+#include "core/hash_map.h"
 #include "core/resource.h"
 #include "scene/2d/light_occluder_2d.h"
 #include "scene/2d/navigation_polygon.h"
@@ -151,6 +152,9 @@ protected:
 	Array _tile_get_shapes(int p_id) const;
 	Array _get_tiles_ids() const;
 	void _decompose_convex_shape(Ref<Shape2D> p_shape);
+	// Shapes already decomposed, by instance -> hash of the points they had then.
+	// Tiles share shapes, and the decomposition only depends on the points.
+	HashMap<ObjectID, uint32_t> decomposed_shapes;
 	List<Vector2> _autotile_get_subtile_candidates_for_bitmask(int p_id, uint16_t p_bitmask) const;
 
 	uint32_t _count_bitmask_bits(uint32_t p_bitmask);

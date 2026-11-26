@@ -141,7 +141,29 @@ static PoolVector<uint8_t> _webp_lossless_pack(const Ref<Image> &p_image) {
 	return dst;
 }
 
+#ifdef HORIZON_ENABLED
+// Load-time stats for the Switch port (printed with the deko3d upload stats).
+uint64_t switch_webp_decode_usec = 0;
+uint32_t switch_webp_decodes = 0;
+uint64_t switch_webp_decode_bytes = 0;
+
+static Ref<Image> _webp_lossy_unpack_impl(const PoolVector<uint8_t> &p_buffer);
+
 static Ref<Image> _webp_lossy_unpack(const PoolVector<uint8_t> &p_buffer) {
+	const uint64_t t0 = OS::get_singleton()->get_ticks_usec();
+	Ref<Image> img = _webp_lossy_unpack_impl(p_buffer);
+	switch_webp_decode_usec += OS::get_singleton()->get_ticks_usec() - t0;
+	switch_webp_decodes++;
+	if (img.is_valid()) {
+		switch_webp_decode_bytes += img->get_data().size();
+	}
+	return img;
+}
+
+static Ref<Image> _webp_lossy_unpack_impl(const PoolVector<uint8_t> &p_buffer) {
+#else
+static Ref<Image> _webp_lossy_unpack(const PoolVector<uint8_t> &p_buffer) {
+#endif
 	int size = p_buffer.size() - 4;
 	ERR_FAIL_COND_V(size <= 0, Ref<Image>());
 	PoolVector<uint8_t>::Read r = p_buffer.read();

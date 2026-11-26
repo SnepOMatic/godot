@@ -37,6 +37,7 @@
 #include <zlib.h>
 
 #include "main/main.h"
+#include "switch_keymap.h"
 #include "os_switch.h"
 
 #include <string.h>
@@ -47,10 +48,90 @@
 #endif
 
 extern bool switch_file_log; // os_switch.cpp
+extern bool switch_render_thread_explicit; // os_switch.cpp
+extern bool switch_physics_thread; // os_switch.cpp
+extern bool switch_profile_enabled; // os_switch.cpp: --switch-profile
+void switch_profile_begin(); // os_switch.cpp
 extern const char *switch_log_path; // os_switch.cpp
+extern bool switch_buttons_by_label; // joypad_switch.cpp: --switch-buttons=
 
 #define FB_WIDTH 1280
 #define FB_HEIGHT 720
+
+// platform/switch thread wrapper (C).
+extern "C" int godot_switch_pause_stray_threads(void);
+extern "C" void godot_switch_exit_trace(const char *p_msg);
+extern "C" void switch_exit_begin(void); // switch_exit.c: HOME -> Close handling
+extern "C" void switch_exit_finish(void);
+extern "C" void switch_log_flush(void); // os_switch.cpp
+
+extern "C" u64 switch_module_base(void); // switch_crash_handler.c
+extern String switch_startup_note; // os_switch.cpp: printed once logging is up.
+
+// --- Performance mode (--switch-clocks=boost), mirrors godot-switch ---
+// Boost-profile clocks: CPU 1785 MHz, GPU 768 (docked) / 460.8 (handheld) MHz,
+// EMC 1600 / 1331.2 MHz. Re-applied by OS_Switch::run on dock/undock.
+static ClkrstSession g_cpu_session, g_gpu_session, g_emc_session;
+static bool g_clkrst_ok = false, g_cpu_ok = false, g_gpu_ok = false, g_emc_ok = false;
+static bool g_clocks_boost = false;
+
+bool switch_clocks_boost_enabled() {
+	return g_clocks_boost;
+}
+
+void switch_clocks_apply(bool p_docked) {
+	if (!g_clkrst_ok || !g_clocks_boost) {
+		return;
+	}
+	if (g_cpu_ok) {
+		clkrstSetClockRate(&g_cpu_session, 1785000000);
+	}
+	if (g_gpu_ok) {
+		clkrstSetClockRate(&g_gpu_session, p_docked ? 768000000 : 460800000);
+	}
+	if (g_emc_ok) {
+		clkrstSetClockRate(&g_emc_session, p_docked ? 1600000000 : 1331200000);
+	}
+}
+
+uint32_t switch_clocks_get_gpu_mhz() {
+	u32 hz = 0;
+	if (!g_clkrst_ok || !g_gpu_ok || R_FAILED(clkrstGetClockRate(&g_gpu_session, &hz))) {
+		return 0;
+	}
+	return hz / 1000000;
+}
+
+static void switch_clocks_boost() {
+	if (!g_clkrst_ok) {
+		g_clkrst_ok = R_SUCCEEDED(clkrstInitialize());
+		if (g_clkrst_ok) {
+			g_cpu_ok = R_SUCCEEDED(clkrstOpenSession(&g_cpu_session, PcvModuleId_CpuBus, 3));
+			g_gpu_ok = R_SUCCEEDED(clkrstOpenSession(&g_gpu_session, PcvModuleId_GPU, 3));
+			g_emc_ok = R_SUCCEEDED(clkrstOpenSession(&g_emc_session, PcvModuleId_EMC, 3));
+		}
+	}
+	g_clocks_boost = true;
+	switch_clocks_apply(appletGetOperationMode() == AppletOperationMode_Console);
+}
+
+static void switch_clocks_shutdown() {
+	if (!g_clkrst_ok) {
+		return;
+	}
+	// Closing the sessions hands the clocks back to the system's profile.
+	if (g_emc_ok) {
+		clkrstCloseSession(&g_emc_session);
+	}
+	if (g_gpu_ok) {
+		clkrstCloseSession(&g_gpu_session);
+	}
+	if (g_cpu_ok) {
+		clkrstCloseSession(&g_cpu_session);
+	}
+	clkrstExit();
+	g_clkrst_ok = false;
+}
 
 int main(int argc, char *argv[]) {
 	socketInitializeDefault();
@@ -125,6 +206,10 @@ int main(int argc, char *argv[]) {
 		return 0;
 	}
 
+	// HOME -> "Close software" becomes an exit request we shut down cleanly for,
+	// instead of Horizon killing the process mid-frame (see switch_exit.c).
+	switch_exit_begin();
+
 	// Command line, matching the Godot 4 Switch port (run_game.sh etc.):
 	//   --rendering-driver deko3d|opengl3|gles3|gles2   (also --rendering-driver=X)
 	//   --rendering-method <any>                         (accepted, ignored: Godot 3 has one 2D/3D path per driver)
@@ -135,6 +220,8 @@ int main(int argc, char *argv[]) {
 	char **main_argv = (char **)malloc(sizeof(char *) * (argc + 2));
 	int main_argc = 0;
 	main_argv[main_argc++] = argv[0];
+	const char *keymap_arg = nullptr;
+	const char *main_pack_arg = nullptr;
 	for (int i = 1; i < argc; i++) {
 		const char *a = argv[i];
 		const char *value = nullptr;
@@ -170,6 +257,10 @@ int main(int argc, char *argv[]) {
 		} else if (strcmp(a, "--switch-dksh") == 0 && i + 1 < argc) {
 			i++;
 		} else if (strncmp(a, "--switch-dksh=", 14) == 0) {
+		} else if (strcmp(a, "--switch-profile") == 0) {
+			switch_profile_enabled = true;
+		} else if (strcmp(a, "--switch-physics-thread") == 0) {
+			switch_physics_thread = true;
 		} else if (strcmp(a, "--switch-log") == 0) {
 			switch_file_log = true;
 #ifdef DEKO3D_ENABLED
@@ -181,7 +272,23 @@ int main(int argc, char *argv[]) {
 			socketExit();
 			return rc;
 #endif
+		} else if (strncmp(a, "--switch-buttons=", 17) == 0) {
+			// positional: Switch B (bottom) = joypad button 0, SDL-style.
+			// labels (default): Switch A = button 0 ("A" in Xbox-style prompts).
+			switch_buttons_by_label = strcmp(a + 17, "positional") != 0;
+		} else if (strcmp(a, "--switch-clocks=boost") == 0) {
+			// The picker's "Performance mode": boost-profile clocks (same values as the
+			// Godot 4 port). More speed, more power draw / heat in handheld mode.
+			switch_clocks_boost();
+		} else if ((strcmp(a, "--switch-keymap") == 0 && i + 1 < argc) || strncmp(a, "--switch-keymap=", 16) == 0) {
+			keymap_arg = a[15] == '=' ? a + 16 : argv[++i];
 		} else {
+			if (strcmp(a, "--main-pack") == 0 && i + 1 < argc) {
+				main_pack_arg = argv[i + 1]; // Passed on to Main; only peeked at for <pck>.keymap.
+			}
+			if (strcmp(a, "--render-thread") == 0) {
+				switch_render_thread_explicit = true; // Passed on to Main as usual.
+			}
 			consumed = false;
 		}
 		if (!consumed) {
@@ -190,8 +297,31 @@ int main(int argc, char *argv[]) {
 	}
 	main_argv[main_argc] = nullptr;
 
+	{
+		// Joypad -> keyboard keymap (switch_keymap.h): --switch-keymap <path>, else
+		// <main pack>.keymap when it exists (engine-picker writes it there).
+		char path[1024] = "";
+		const char *src = keymap_arg ? keymap_arg : main_pack_arg;
+		if (src) {
+			size_t n = strlen(src);
+			if (n >= 2 && src[0] == '"' && src[n - 1] == '"') {
+				src++;
+				n -= 2; // libnx keeps quotes that aren't at the start of an argument.
+			}
+			snprintf(path, sizeof path, "%.*s%s", (int)n, src, keymap_arg ? "" : ".keymap");
+		}
+		switch_keymap_set_path(path);
+	}
+
 	OS_Switch os;
 	os.set_executable_path(argv[0]);
+	{
+		// Where the NRO is loaded, for GDB (scripts/switch_gdb_profile.py) and for
+		// decoding addresses by hand. Printed once the log exists (Main::setup).
+		char base_msg[96];
+		snprintf(base_msg, sizeof base_msg, "Switch: module base 0x%llx (GDB: add-symbol-file <elf> -o 0x%llx)", (unsigned long long)switch_module_base(), (unsigned long long)switch_module_base());
+		switch_startup_note = base_msg;
+	}
 
 	char *cwd = (char *)malloc(PATH_MAX);
 	getcwd(cwd, PATH_MAX);
@@ -200,19 +330,33 @@ int main(int argc, char *argv[]) {
 	if (err != OK) {
 		free(cwd);
 
+		switch_clocks_shutdown();
 		socketExit();
+		switch_exit_finish();
 		return 255;
 	}
 
+	switch_profile_begin(); // After Main::setup (script languages exist), before autoloads load.
 	if (Main::start()) {
 		os.run(); // it is actually the OS that decides how to run
 	}
+	godot_switch_exit_trace("main loop finished, Main::cleanup() starting");
 	Main::cleanup();
+	{
+		const int paused = godot_switch_pause_stray_threads();
+		char msg[96];
+		snprintf(msg, sizeof msg, "Main::cleanup() done; paused %d stray thread(s)", paused);
+		godot_switch_exit_trace(msg);
+	}
 
 	chdir(cwd);
 	free(cwd);
 
+	switch_clocks_shutdown();
 	romfsExit();
 	socketExit();
+	godot_switch_exit_trace("returning from main");
+	switch_log_flush(); // The process may end in switch_exit_finish, before the logger closes.
+	switch_exit_finish(); // Closed from HOME: the process ends here.
 	return os.get_exit_code();
 }

@@ -1141,7 +1141,60 @@ void TileSet::_decompose_convex_shape(Ref<Shape2D> p_shape) {
 	if (!convex.is_valid()) {
 		return;
 	}
-	Vector<Vector<Vector2>> decomp = Geometry::decompose_polygon_in_convex(convex->get_points());
+
+	// The same shape is assigned to many tiles (and again for every autotile
+	// coordinate); decomposing it each time cost seconds on large tilesets.
+	// Skip shapes already done with the same points.
+	const Vector<Vector2> points = convex->get_points();
+	uint32_t points_hash = hash_djb2_one_32(points.size());
+	{
+		const Vector2 *r = points.ptr();
+		for (int i = 0; i < points.size(); i++) {
+			points_hash = hash_djb2_one_float(r[i].x, points_hash);
+			points_hash = hash_djb2_one_float(r[i].y, points_hash);
+		}
+	}
+	const ObjectID shape_id = convex->get_instance_id();
+	const uint32_t *done = decomposed_shapes.getptr(shape_id);
+	if (done && *done == points_hash) {
+		return;
+	}
+	decomposed_shapes[shape_id] = points_hash;
+
+	// Already convex (the usual case): nothing to decompose. Same result as the
+	// partition returning a single piece, without triangulating.
+	{
+		const Vector2 *r = points.ptr();
+		const int n = points.size();
+		bool convex_poly = n >= 3;
+		int sign = 0;
+		real_t turning = 0;
+		for (int i = 0; convex_poly && i < n; i++) {
+			const Vector2 a = r[i];
+			const Vector2 b = r[(i + 1) % n];
+			const Vector2 c = r[(i + 2) % n];
+			const Vector2 e1 = b - a;
+			const Vector2 e2 = c - b;
+			const real_t cross = e1.cross(e2);
+			if (Math::is_zero_approx(cross)) {
+				continue; // Collinear points don't break convexity.
+			}
+			const int s = cross > 0 ? 1 : -1;
+			if (sign != 0 && s != sign) {
+				convex_poly = false;
+			}
+			sign = s;
+			turning += e1.angle_to(e2);
+		}
+		// Consistent turning that adds up to one full turn: simple and convex
+		// (a self-intersecting star turns the same way but twice or more).
+		if (convex_poly && sign != 0 && Math::abs(Math::abs(turning) - Math_TAU) < 0.01) {
+			convex->set_meta("decomposed", Variant());
+			return;
+		}
+	}
+
+	Vector<Vector<Vector2>> decomp = Geometry::decompose_polygon_in_convex(points);
 	if (decomp.size() > 1) {
 		Array sub_shapes;
 		for (int i = 0; i < decomp.size(); i++) {

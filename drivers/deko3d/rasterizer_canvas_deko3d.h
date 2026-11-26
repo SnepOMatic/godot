@@ -40,6 +40,15 @@ public:
 	Deko3dAlloc vertex_code;
 	Deko3dAlloc fragment_code;
 
+	// --- 2D lights (light pass over default-shader items) ---
+	bool light_shaders_ok = false;
+	dk::Shader light_vertex_shader;
+	dk::Shader light_fragment_shader;
+	Deko3dAlloc light_vertex_code;
+	Deko3dAlloc light_fragment_code;
+	Light *light_pass = nullptr; // Set while an item is redrawn for a light.
+	Light *cur_light = nullptr; // Light of the bound pipeline.
+
 	// --- Pipeline state (default shader, or a material's custom shader) ---
 	typedef RasterizerStorageDeko3d::Shader Shader;
 	typedef RasterizerStorageDeko3d::Material Material;

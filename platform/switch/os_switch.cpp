@@ -29,6 +29,14 @@
 /**************************************************************************/
 
 #include "os_switch.h"
+#include "core/project_settings.h"
+#include "core/map.h"
+#include "core/pair.h"
+#include "core/os/mutex.h"
+#include "main/performance.h"
+#include "core/sort_array.h"
+#include "core/script_language.h"
+#include "core/switch_profile.h"
 #include "context_gl_switch_egl.h"
 #include "switch_wrapper.h"
 
@@ -50,7 +58,14 @@
 #include "core/os/keyboard.h"
 
 #include <inttypes.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
 #include <netinet/in.h>
+#include <dirent.h>
+#include <sys/stat.h>
+#include <time.h>
 #include <stdio.h>
 
 #define ENABLE_NXLINK
@@ -70,29 +85,285 @@ Error OS_Switch::get_entropy(uint8_t *r_buffer, int p_bytes) {
 // Appends every Godot print/error to a file on the SD card, flushed per line so
 // it survives crashes (nxlink output isn't always available). Enabled with
 // --log-file <path>, --deko3d or --switch-log.
+// Log file, flushed per write. Each line starts with the seconds since launch
+// ("[  12.345] "), so slow phases (loading, shader compiles...) show up in the log.
+// Writes are serialized: the render thread logs too.
+// Flushes: errors immediately, other lines at most every FLUSH_INTERVAL. A flush
+// to the SD card costs milliseconds, so flushing every line made games that
+// print each frame crawl (8 prints a frame -> 12 fps). The crash handler flushes
+// what's pending (switch_log_flush), so a crash still keeps the last lines.
+class SwitchFileLogger;
+static SwitchFileLogger *switch_file_logger = nullptr;
+
 class SwitchFileLogger : public Logger {
 	FILE *file = nullptr;
+	bool at_line_start = true;
+	u64 start_tick = 0;
+	u64 last_flush_tick = 0;
+	pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	static constexpr u64 FLUSH_INTERVAL_NS = 250000000ULL;
 
 public:
 	explicit SwitchFileLogger(const char *p_path) {
 		file = fopen(p_path, "w");
+		if (file) {
+			setvbuf(file, nullptr, _IOFBF, 64 * 1024);
+		}
+		start_tick = armGetSystemTick();
+		last_flush_tick = start_tick;
+		switch_file_logger = this;
+	}
+	// Unlocked on purpose: called from the crash handler, where the lock may be
+	// held by the crashed thread.
+	void flush_now() {
+		if (file) {
+			fflush(file);
+		}
 	}
 	virtual void logv(const char *p_format, va_list p_list, bool p_err) _PRINTF_FORMAT_ATTRIBUTE_2_0 {
 		if (!file || !should_log(p_err)) {
 			return;
 		}
-		vfprintf(file, p_format, p_list);
-		fflush(file);
+		char buf[2048];
+		va_list copy;
+		va_copy(copy, p_list);
+		const int len = vsnprintf(buf, sizeof buf, p_format, copy);
+		va_end(copy);
+		char *text = buf;
+		char *heap = nullptr;
+		if (len < 0) {
+			return;
+		}
+		if (len >= (int)sizeof buf) {
+			heap = (char *)malloc(len + 1);
+			if (!heap) {
+				return;
+			}
+			vsnprintf(heap, len + 1, p_format, p_list);
+			text = heap;
+		}
+
+		pthread_mutex_lock(&lock);
+		const double secs = (double)armTicksToNs(armGetSystemTick() - start_tick) / 1e9;
+		const char *p = text;
+		while (*p) {
+			if (at_line_start) {
+				fprintf(file, "[%8.3f] ", secs);
+				at_line_start = false;
+			}
+			const char *nl = strchr(p, '\n');
+			const size_t n = nl ? (size_t)(nl - p) + 1 : strlen(p);
+			fwrite(p, 1, n, file);
+			p += n;
+			if (nl) {
+				at_line_start = true;
+			}
+		}
+		const u64 now = armGetSystemTick();
+		if (p_err || armTicksToNs(now - last_flush_tick) >= FLUSH_INTERVAL_NS) {
+			fflush(file);
+			last_flush_tick = now;
+		}
+		pthread_mutex_unlock(&lock);
+		free(heap);
 	}
 	virtual ~SwitchFileLogger() {
+		if (switch_file_logger == this) {
+			switch_file_logger = nullptr;
+		}
 		if (file) {
 			fclose(file);
 		}
 	}
 };
 
+extern "C" void switch_log_flush(void) {
+	if (switch_file_logger) {
+		switch_file_logger->flush_now();
+	}
+}
+
+struct _SwitchProfSelfSort {
+	_FORCE_INLINE_ bool operator()(const ScriptLanguage::ProfilingInfo &A, const ScriptLanguage::ProfilingInfo &B) const {
+		return A.self_time > B.self_time;
+	}
+};
+
 bool switch_file_log = false;
-const char *switch_log_path = "sdmc:/godot/godot.log"; // --log-file <path>
+bool switch_profile_enabled = false; // --switch-profile (core/switch_profile.h)
+thread_local int SwitchProfileScope::depth = 0;
+thread_local uint64_t *SwitchProfileScope::child_usec = nullptr;
+
+struct SwitchProfileTotal {
+	uint32_t count = 0;
+	uint64_t self_usec = 0;
+};
+static Mutex switch_profile_totals_mutex;
+static Map<String, SwitchProfileTotal> switch_profile_totals;
+
+void switch_profile_account(const char *p_what, const String &p_detail, uint64_t p_self_usec) {
+	const String ext = p_detail.get_extension();
+	const String key = String(p_what) + " ." + (ext.empty() ? String("?") : ext);
+	MutexLock lock(switch_profile_totals_mutex);
+	SwitchProfileTotal &t = switch_profile_totals[key];
+	t.count++;
+	t.self_usec += p_self_usec;
+}
+
+struct _SwitchProfTotalSort {
+	_FORCE_INLINE_ bool operator()(const Pair<String, SwitchProfileTotal> &A, const Pair<String, SwitchProfileTotal> &B) const {
+		return A.second.self_usec > B.second.self_usec;
+	}
+};
+static uint64_t switch_profile_last_report = 0;
+
+// GDScript profiling: Godot's own per-function profiler (only collects data in
+// builds with DEBUG_ENABLED, i.e. target=release_debug).
+void switch_profile_begin() {
+	if (!switch_profile_enabled) {
+		return;
+	}
+	for (int i = 0; i < ScriptServer::get_language_count(); i++) {
+		ScriptServer::get_language(i)->profiling_start();
+	}
+	switch_profile_last_report = OS::get_singleton()->get_ticks_usec();
+	print_line("[prof] profiling on: loads/instances over 20 ms, top script functions + frame times every 5 s.");
+#ifndef DEBUG_ENABLED
+	print_line("[prof] (script function times need a target=release_debug build; this build only times loads.)");
+#endif
+}
+
+static void switch_profile_report(bool p_force) {
+	if (!switch_profile_enabled) {
+		return;
+	}
+	const uint64_t now = OS::get_singleton()->get_ticks_usec();
+	const uint64_t span = now - switch_profile_last_report;
+	if (!p_force && span < 5000000) {
+		return;
+	}
+	switch_profile_last_report = now;
+
+	Performance *perf = Performance::get_singleton();
+	if (perf) {
+		print_line(vformat("[prof] ---- last %.1f s: %d fps, process %.1f ms, physics %.1f ms, objects %d",
+				span / 1e6, (int)perf->get_monitor(Performance::TIME_FPS), perf->get_monitor(Performance::TIME_PROCESS) * 1000.0,
+				perf->get_monitor(Performance::TIME_PHYSICS_PROCESS) * 1000.0, (int)perf->get_monitor(Performance::OBJECT_COUNT)));
+	}
+
+	{
+		extern uint64_t switch_fs_opens, switch_fs_open_usec; // drivers/unix/file_access_unix.cpp
+		extern uint64_t switch_pack_opens, switch_pack_reuses; // core/io/file_access_pack.cpp
+		print_line(vformat("[prof] files: %d SD opens (%d ms), pack handles: %d opened, %d reused",
+				(int)switch_fs_opens, (int)(switch_fs_open_usec / 1000), (int)switch_pack_opens, (int)switch_pack_reuses));
+		switch_fs_opens = switch_fs_open_usec = switch_pack_opens = switch_pack_reuses = 0;
+	}
+
+	{
+		// Every load/instance in the interval, by type, by self time.
+		Vector<Pair<String, SwitchProfileTotal>> totals;
+		{
+			MutexLock lock(switch_profile_totals_mutex);
+			for (Map<String, SwitchProfileTotal>::Element *E = switch_profile_totals.front(); E; E = E->next()) {
+				totals.push_back(Pair<String, SwitchProfileTotal>(E->key(), E->get()));
+			}
+			switch_profile_totals.clear();
+		}
+		if (totals.size()) {
+			totals.sort_custom<_SwitchProfTotalSort>();
+			String line = "[prof] by type (self time):";
+			for (int i = 0; i < MIN(totals.size(), 10); i++) {
+				line += vformat(" %s %d ms/%d", totals[i].first, (int)(totals[i].second.self_usec / 1000), (int)totals[i].second.count);
+				line += i + 1 < MIN(totals.size(), 10) ? "," : "";
+			}
+			print_line(line);
+		}
+	}
+
+	{
+		// 2D physics: where each step's time goes (servers/physics_2d).
+		extern uint64_t switch_phys_steps, switch_phys_step_usec, switch_phys_shapes_usec, switch_phys_stage_usec[5];
+		extern uint64_t switch_phys_queries_usec, switch_phys_active_objects, switch_phys_collision_pairs;
+		if (switch_phys_steps) {
+			const double n = (double)switch_phys_steps;
+			print_line(vformat("[prof] physics: %d steps, %.2f ms/step (shapes %.2f, forces+broadphase %.2f, islands %.2f",
+					(int)switch_phys_steps, switch_phys_step_usec / n / 1000.0, switch_phys_shapes_usec / n / 1000.0, switch_phys_stage_usec[0] / n / 1000.0,
+					switch_phys_stage_usec[1] / n / 1000.0) +
+					vformat(", setup %.2f, solve %.2f, velocities %.2f), callbacks %.2f ms/step,", switch_phys_stage_usec[2] / n / 1000.0, switch_phys_stage_usec[3] / n / 1000.0,
+							switch_phys_stage_usec[4] / n / 1000.0, switch_phys_queries_usec / n / 1000.0) +
+					vformat(" ~%d active objects, ~%d collision pairs", (int)(switch_phys_active_objects / n), (int)(switch_phys_collision_pairs / n)));
+		}
+		switch_phys_steps = switch_phys_step_usec = switch_phys_shapes_usec = switch_phys_queries_usec = 0;
+		switch_phys_active_objects = switch_phys_collision_pairs = 0;
+		for (int i = 0; i < 5; i++) {
+			switch_phys_stage_usec[i] = 0;
+		}
+	}
+
+	static ScriptLanguage::ProfilingInfo info[1024];
+	for (int l = 0; l < ScriptServer::get_language_count(); l++) {
+		ScriptLanguage *lang = ScriptServer::get_language(l);
+		const int n = lang->profiling_get_accumulated_data(info, 1024);
+		if (n <= 0) {
+			continue;
+		}
+		// Top functions by self time (time in the function itself, not callees).
+		SortArray<ScriptLanguage::ProfilingInfo, _SwitchProfSelfSort> sorter;
+		sorter.sort(info, n);
+		for (int i = 0; i < MIN(n, 15); i++) {
+			if (info[i].self_time < 1000) {
+				break;
+			}
+			print_line(vformat("[prof]   %6d ms self %6d ms total %7d calls  %s", (int)(info[i].self_time / 1000), (int)(info[i].total_time / 1000),
+					(int)info[i].call_count, String(info[i].signature)));
+		}
+		// Restart, so each report covers only its own interval.
+		lang->profiling_stop();
+		lang->profiling_start();
+	}
+}
+String switch_startup_note; // Set by main(), printed once the loggers exist.
+bool switch_physics_thread = false; // --switch-physics-thread: 2D physics on its own thread.
+const char *switch_log_path = nullptr; // --log-file <path>; default: switch_make_log_path().
+
+// [Switch] One log per run: sdmc:/godot/logs/<prefix>_<YYYYMMDD_HHMMSS>.txt,
+// keeping the newest SWITCH_LOG_KEEP of them. Written into r_path.
+#define SWITCH_LOG_KEEP 30
+static int _switch_log_name_cmp(const void *a, const void *b) {
+	return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+static void switch_make_log_path(const char *p_prefix, char *r_path, size_t p_size) {
+	mkdir("sdmc:/godot", 0777);
+	mkdir("sdmc:/godot/logs", 0777);
+	const size_t plen = strlen(p_prefix);
+	DIR *dir = opendir("sdmc:/godot/logs");
+	if (dir) {
+		char *names[512];
+		int count = 0;
+		struct dirent *e;
+		while ((e = readdir(dir)) && count < 512) {
+			const size_t n = strlen(e->d_name);
+			if (strncmp(e->d_name, p_prefix, plen) == 0 && e->d_name[plen] == '_' && n > 4 && strcmp(e->d_name + n - 4, ".txt") == 0) {
+				names[count++] = strdup(e->d_name);
+			}
+		}
+		closedir(dir);
+		qsort(names, count, sizeof(char *), _switch_log_name_cmp);
+		for (int i = 0; i < count; i++) {
+			if (i < count - (SWITCH_LOG_KEEP - 1)) { // Room for this run's file.
+				char old[512];
+				snprintf(old, sizeof old, "sdmc:/godot/logs/%s", names[i]);
+				remove(old);
+			}
+			free(names[i]);
+		}
+	}
+	time_t now = time(NULL);
+	struct tm tmv;
+	localtime_r(&now, &tmv);
+	snprintf(r_path, p_size, "sdmc:/godot/logs/%s_%04d%02d%02d_%02d%02d%02d.txt", p_prefix,
+			tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday, tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+}
 
 void OS_Switch::initialize_core() {
 #ifdef DEKO3D_ENABLED
@@ -101,7 +372,15 @@ void OS_Switch::initialize_core() {
 	}
 #endif
 	if (switch_file_log) {
+		static char default_log_path[256];
+		if (!switch_log_path) {
+			switch_make_log_path("godot3", default_log_path, sizeof default_log_path);
+			switch_log_path = default_log_path;
+		}
 		add_logger(memnew(SwitchFileLogger(switch_log_path)));
+	}
+	if (switch_startup_note != "") {
+		print_line(switch_startup_note);
 	}
 
 #if !defined(NO_THREADS)
@@ -131,6 +410,13 @@ void OS_Switch::swap_buffers() {
 
 Error OS_Switch::initialize(const VideoMode &p_desired, int p_video_driver, int p_audio_driver) {
 	gl_context = NULL;
+	if (switch_physics_thread) {
+		// Opt-in: Godot 3's multi-threaded 2D physics model, which steps physics on
+		// its own thread (another core) instead of the game's main thread. Read when
+		// the physics server is created, which happens after this.
+		ProjectSettings::get_singleton()->set("physics/2d/thread_model", 2);
+		print_line("Switch: 2D physics on its own thread (--switch-physics-thread).");
+	}
 #ifdef DEKO3D_ENABLED
 	if (switch_use_deko3d) {
 		// deko3d rasterizer (drivers/deko3d): no EGL/GL context at all.
@@ -293,9 +579,24 @@ OS::VideoMode OS_Switch::get_video_mode(int p_screen) const {
 
 void OS_Switch::get_fullscreen_mode_list(List<OS::VideoMode> *p_list, int p_screen) const {}
 
+bool switch_render_thread_explicit = false; // --render-thread given on the command line.
+
 OS::RenderThreadMode OS_Switch::get_render_thread_mode() const {
-	if (OS::get_render_thread_mode() == OS::RenderThreadMode::RENDER_SEPARATE_THREAD) {
+#ifdef DEKO3D_ENABLED
+	// deko3d renders on the main thread by default ("safe"). A separate render
+	// thread is possible (deko3d isn't tied to a thread like the EGL context) but
+	// every VisualServer call that returns a value then waits for the render
+	// thread's frame: Paint Gal ran at ~12 fps that way vs 60 fps without, while
+	// Little Runmo was 60 fps either way. Opt in with --render-thread separate.
+	if (switch_use_deko3d) {
+		if (switch_render_thread_explicit) {
+			return OS::get_render_thread_mode();
+		}
 		return OS::RENDER_THREAD_SAFE;
+	}
+#endif
+	if (OS::get_render_thread_mode() == OS::RenderThreadMode::RENDER_SEPARATE_THREAD) {
+		return OS::RENDER_THREAD_SAFE; // EGL context lives on the main thread.
 	}
 	return OS::get_render_thread_mode();
 }
@@ -439,12 +740,17 @@ void OS_Switch::key(uint32_t p_key, bool p_pressed) {
 	input->parse_input_event(ev);
 };
 
+extern "C" bool switch_exit_requested(void); // switch_exit.c
+bool switch_clocks_boost_enabled(); // godot_switch.cpp: --switch-clocks=boost
+void switch_clocks_apply(bool p_docked);
+
 void OS_Switch::run() {
 	if (!main_loop) {
 		TRACE("no main loop???\n");
 		return;
 	}
 
+	switch_profile_report(true); // Covers Main::start (autoloads + main scene).
 	main_loop->init();
 
 	swkbdInlineLaunchForLibraryApplet(&inline_keyboard, SwkbdInlineMode_AppletDisplay, 0);
@@ -460,7 +766,17 @@ void OS_Switch::run() {
 
 	hidInitializeTouchScreen();
 
+	int last_operation_mode = appletGetOperationMode();
+
 	while (appletMainLoop()) {
+		if (switch_clocks_boost_enabled()) {
+			// Docking/undocking resets the clocks to the new mode's profile.
+			const int mode = appletGetOperationMode();
+			if (mode != last_operation_mode) {
+				switch_clocks_apply(mode == AppletOperationMode_Console);
+				last_operation_mode = mode;
+			}
+		}
 		if (g_swkbd_open) {
 			for (int i = 0; i < last_touch_count; i++) {
 				Ref<InputEventScreenTouch> st;
@@ -523,6 +839,15 @@ void OS_Switch::run() {
 
 		if (Main::iteration())
 			break;
+		switch_profile_report(false);
+	}
+	switch_profile_report(true);
+
+	if (switch_exit_requested()) {
+		// HOME -> Close: let the game react as to a window close (save, etc.)
+		// before the normal shutdown.
+		print_line("Switch: closed from the HOME menu, shutting down.");
+		main_loop->notification(MainLoop::NOTIFICATION_WM_QUIT_REQUEST);
 	}
 
 	swkbdInlineClose(&inline_keyboard);

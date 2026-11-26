@@ -41,6 +41,56 @@ void main() {
 }
 )";
 
+// 2D light pass (GLES3 canvas.glsl USE_LIGHTING, minus normal maps/shadows):
+// the item is drawn again per Light2D, its color multiplied by the light
+// texture * color, blended by the light's mode. Outside the light texture the
+// item is hidden, except in mask mode (light_params.x = 1).
+static const char *CANVAS_LIGHT_VS = R"(#version 460
+layout(location = 0) in vec2 a_pos;
+layout(location = 1) in vec2 a_uv;
+layout(location = 2) in vec4 a_color;
+layout(std140, binding = 0) uniform CanvasData {
+	vec4 proj; // ndc = pos * proj.xy + proj.zw
+};
+layout(std140, binding = 1) uniform LightData {
+	mat4 light_matrix; // canvas -> light texture UV
+	vec4 light_color; // color * energy
+	vec4 light_params; // x: alpha outside the light texture (1 = mask mode)
+};
+layout(location = 0) out vec2 v_uv;
+layout(location = 1) out vec4 v_color;
+layout(location = 2) out vec2 v_light_uv;
+void main() {
+	gl_Position = vec4(a_pos * proj.xy + proj.zw, 0.0, 1.0);
+	v_uv = a_uv;
+	v_color = a_color;
+	v_light_uv = (light_matrix * vec4(a_pos, 0.0, 1.0)).xy;
+}
+)";
+
+static const char *CANVAS_LIGHT_FS = R"(#version 460
+layout(location = 0) in vec2 v_uv;
+layout(location = 1) in vec4 v_color;
+layout(location = 2) in vec2 v_light_uv;
+layout(std140, binding = 1) uniform LightData {
+	mat4 light_matrix;
+	vec4 light_color;
+	vec4 light_params;
+};
+layout(binding = 0) uniform sampler2D u_texture;
+layout(binding = 1) uniform sampler2D light_texture;
+layout(location = 0) out vec4 out_color;
+void main() {
+	vec4 color = texture(u_texture, v_uv) * v_color;
+	if (any(lessThan(v_light_uv, vec2(0.0))) || any(greaterThanEqual(v_light_uv, vec2(1.0)))) {
+		color.a *= light_params.x;
+	} else {
+		color *= texture(light_texture, v_light_uv) * light_color;
+	}
+	out_color = color;
+}
+)";
+
 /* ---------------------------------------------------------------------- */
 /* Targets                                                                */
 /* ---------------------------------------------------------------------- */
@@ -101,7 +151,7 @@ void RasterizerCanvasDeko3d::ensure_target() {
 	}
 
 	// Make previous targets' writes visible to texture reads in this one.
-	dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+	dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_Shader | DkInvalidateFlags_L2Cache);
 
 	DkImageView view;
 	dkImageViewDefaults(&view, image);
@@ -240,7 +290,7 @@ void RasterizerCanvasDeko3d::_set_blend(int p_mode) {
 }
 
 void RasterizerCanvasDeko3d::_apply_pipeline(Shader *p_shader, Material *p_material) {
-	if (pipeline_valid && p_shader == cur_shader && p_material == cur_material) {
+	if (pipeline_valid && p_shader == cur_shader && p_material == cur_material && light_pass == cur_light) {
 		return;
 	}
 	flush();
@@ -250,8 +300,58 @@ void RasterizerCanvasDeko3d::_apply_pipeline(Shader *p_shader, Material *p_mater
 	dk::CmdBuf &cmd = ctx->cmd();
 	cur_shader = p_shader;
 	cur_material = p_material;
+	cur_light = light_pass;
 	pipeline_valid = true;
 	batch_texture = 0; // Rebind TEXTURE for the new pipeline.
+
+	if (!p_shader && light_pass && light_shaders_ok) {
+		const DkShader *shaders[2] = { &light_vertex_shader, &light_fragment_shader };
+		dkCmdBufBindShaders(cmd, DkStageFlag_GraphicsMask, shaders, 2);
+		dkCmdBufBindUniformBuffer(cmd, DkStage_Vertex, 0, default_ubo, UBO_SIZE);
+
+		// LightData: canvas -> light UV matrix, color * energy, outside alpha.
+		void *cpu = nullptr;
+		DkGpuAddr addr = ctx->ring_alloc(UBO_SIZE, DK_UNIFORM_BUF_ALIGNMENT, &cpu);
+		if (cpu) {
+			float *u = (float *)cpu;
+			memset(u, 0, UBO_SIZE);
+			const Transform2D &m = light_pass->light_shader_xform;
+			u[0] = m.elements[0][0];
+			u[1] = m.elements[0][1];
+			u[4] = m.elements[1][0];
+			u[5] = m.elements[1][1];
+			u[10] = 1.0f;
+			u[12] = m.elements[2][0];
+			u[13] = m.elements[2][1];
+			u[15] = 1.0f;
+			for (int i = 0; i < 4; i++) {
+				u[16 + i] = light_pass->color[i] * light_pass->energy;
+			}
+			u[20] = light_pass->mode == VS::CANVAS_LIGHT_MODE_MASK ? 1.0f : 0.0f;
+			dkCmdBufBindUniformBuffer(cmd, DkStage_Vertex, 1, addr, UBO_SIZE);
+			dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 1, addr, UBO_SIZE);
+		}
+		ctx->flush_descriptors();
+		RasterizerStorageDeko3d::Texture *lt = storage->get_texture(light_pass->texture);
+		if (!lt) {
+			lt = storage->get_texture(storage->white_texture);
+		}
+		const DkResHandle lh = dkMakeTextureHandle(lt ? lt->image_slot : 0, ctx->sampler_slot(Deko3dContext::SAMPLER_FILTER));
+		dkCmdBufBindTextures(cmd, DkStage_Fragment, 1, &lh, 1);
+
+		switch (light_pass->mode) {
+			case VS::CANVAS_LIGHT_MODE_ADD:
+				_set_blend(Shader::BLEND_ADD);
+				break;
+			case VS::CANVAS_LIGHT_MODE_SUB:
+				_set_blend(Shader::BLEND_SUB);
+				break;
+			default: // MIX, MASK
+				_set_blend(Shader::BLEND_MIX);
+				break;
+		}
+		return;
+	}
 
 	if (!p_shader) {
 		const DkShader *shaders[2] = { &vertex_shader, &fragment_shader };
@@ -324,7 +424,7 @@ void RasterizerCanvasDeko3d::_copy_screen() {
 	}
 	flush();
 	dk::CmdBuf &cmd = ctx->cmd();
-	dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+	dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_Shader | DkInvalidateFlags_L2Cache);
 
 	// Mip 0: straight copy (same layout as the target, so SCREEN_UV from
 	// gl_FragCoord lines up exactly as in GLES3). Then a linear-filtered chain
@@ -336,7 +436,7 @@ void RasterizerCanvasDeko3d::_copy_screen() {
 		dkCmdBufBlitImage(cmd, &sv, &r, &dv, &r, 0, 0);
 	}
 	for (int level = 1; level < bb->mipmaps; level++) {
-		dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+		dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_Shader | DkInvalidateFlags_L2Cache);
 		dk::ImageView sv{ bb->image };
 		sv.setMipLevels(level - 1);
 		dk::ImageView dv{ bb->image };
@@ -542,7 +642,7 @@ void RasterizerCanvasDeko3d::_render_item(Item *p_item, const Color &p_item_modu
 	}
 
 	// Back buffer: BackBufferCopy nodes, or the first SCREEN_TEXTURE user per canvas.
-	if (p_item->copy_back_buffer || (shader && shader->uses_screen_texture && !screen_copied)) {
+	if (!light_pass && (p_item->copy_back_buffer || (shader && shader->uses_screen_texture && !screen_copied))) {
 		_copy_screen();
 	}
 	_apply_pipeline(shader, material);
@@ -840,7 +940,30 @@ void RasterizerCanvasDeko3d::canvas_render_items(Item *p_item_list, int p_z, con
 	}
 	for (Item *ci = p_item_list; ci; ci = ci->next) {
 		const Color modulate(ci->final_modulate.r * p_modulate.r, ci->final_modulate.g * p_modulate.g, ci->final_modulate.b * p_modulate.b, ci->final_modulate.a * p_modulate.a);
-		_render_item(ci, modulate);
+
+		Item *material_owner = ci->material_owner ? ci->material_owner : ci;
+		Shader *shader = material_owner->material.is_valid() ? storage->material_get_canvas_shader(material_owner->material, nullptr) : nullptr;
+		// 2D lights (as GLES3): only for the default shader here (custom shaders
+		// would need their light() code), and not for unshaded/non-mix materials.
+		const bool lightable = p_light && light_shaders_ok && !shader;
+
+		// Items under a mask light only show through the light pass.
+		if (!(lightable && ci->light_masked)) {
+			_render_item(ci, modulate);
+		}
+
+		if (lightable) {
+			for (Light *light = p_light; light; light = light->next_ptr) {
+				if (!(ci->light_mask & light->item_mask) || p_z < light->z_min || p_z > light->z_max || !ci->global_rect_cache.intersects_transformed(light->xform_cache, light->rect_cache)) {
+					continue;
+				}
+				flush();
+				light_pass = light;
+				_render_item(ci, modulate);
+				flush();
+				light_pass = nullptr;
+			}
+		}
 	}
 	flush();
 }
@@ -859,6 +982,11 @@ void RasterizerCanvasDeko3d::initialize(RasterizerStorageDeko3d *p_storage, Deko
 	}
 	if (!shaders_ok) {
 		ERR_PRINT("deko3d: canvas shaders failed to compile:\n" + log);
+	}
+	light_shaders_ok = ctx->compile_shader(DkStage_Vertex, CANVAS_LIGHT_VS, light_vertex_shader, light_vertex_code, &log) &&
+			ctx->compile_shader(DkStage_Fragment, CANVAS_LIGHT_FS, light_fragment_shader, light_fragment_code, &log);
+	if (!light_shaders_ok) {
+		ERR_PRINT("deko3d: canvas light shaders failed to compile (2D lights disabled):\n" + log);
 	}
 	verts.reserve(MAX_BATCH_VERTICES);
 }

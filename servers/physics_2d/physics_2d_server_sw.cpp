@@ -1213,12 +1213,30 @@ void Physics2DServerSW::init() {
 	stepper = memnew(Step2DSW);
 };
 
+#ifdef HORIZON_ENABLED
+// --switch-profile: physics step breakdown, accumulated here and printed (and
+// reset) by the Switch profiler report in platform/switch/os_switch.cpp.
+uint64_t switch_phys_steps = 0;
+uint64_t switch_phys_step_usec = 0; // Whole step(), incl. shape updates.
+uint64_t switch_phys_shapes_usec = 0; // _update_shapes()
+uint64_t switch_phys_stage_usec[5] = {}; // Space2DSW::ELAPSED_TIME_* (forces+broadphase, islands, setup, solve, velocities)
+uint64_t switch_phys_queries_usec = 0; // flush_queries(): body/area callbacks into scripts
+uint64_t switch_phys_active_objects = 0; // Summed per step (divide by steps).
+uint64_t switch_phys_collision_pairs = 0;
+#endif
+
 void Physics2DServerSW::step(real_t p_step) {
 	if (!active) {
 		return;
 	}
 
+#ifdef HORIZON_ENABLED
+	const uint64_t step_t0 = OS::get_singleton()->get_ticks_usec();
+#endif
 	_update_shapes();
+#ifdef HORIZON_ENABLED
+	switch_phys_shapes_usec += OS::get_singleton()->get_ticks_usec() - step_t0;
+#endif
 
 	island_count = 0;
 	active_objects = 0;
@@ -1228,7 +1246,18 @@ void Physics2DServerSW::step(real_t p_step) {
 		island_count += E->get()->get_island_count();
 		active_objects += E->get()->get_active_objects();
 		collision_pairs += E->get()->get_collision_pairs();
+#ifdef HORIZON_ENABLED
+		for (int i = 0; i < Space2DSW::ELAPSED_TIME_MAX && i < 5; i++) {
+			switch_phys_stage_usec[i] += E->get()->get_elapsed_time(Space2DSW::ElapsedTime(i));
+		}
+#endif
 	}
+#ifdef HORIZON_ENABLED
+	switch_phys_steps++;
+	switch_phys_step_usec += OS::get_singleton()->get_ticks_usec() - step_t0;
+	switch_phys_active_objects += active_objects;
+	switch_phys_collision_pairs += collision_pairs;
+#endif
 };
 
 void Physics2DServerSW::sync() {
@@ -1250,6 +1279,9 @@ void Physics2DServerSW::flush_queries() {
 	}
 
 	flushing_queries = false;
+#ifdef HORIZON_ENABLED
+	switch_phys_queries_usec += OS::get_singleton()->get_ticks_usec() - time_beg;
+#endif
 
 	if (ScriptDebugger::get_singleton() && ScriptDebugger::get_singleton()->is_profiling()) {
 		uint64_t total_time[Space2DSW::ELAPSED_TIME_MAX];

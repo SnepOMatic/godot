@@ -116,10 +116,27 @@ void AudioDriverSwitch::thread_func(void *p_udata) {
 
 	svcSetThreadPriority(CUR_THREAD_HANDLE, 0x2B);
 
+	// The AudioServer lock is held only while mixing. Waiting for the hardware
+	// (audrenWaitFrame) happens unlocked: every AudioServer::lock() on the game's
+	// main thread (e.g. AudioStreamPlayer.stream/bus set while a scene is
+	// instanced) used to wait out a whole audio frame, ~10 ms per call.
+	// audrv* calls are only made from this thread, so they need no lock.
 	while (!ad->exit_thread) {
+		audrvUpdate(&ad->audren_driver);
+		int free_buffer = -1;
+		for (int i = 0; i < 2; i++) {
+			if (ad->audren_buffers[i].state == AudioDriverWaveBufState_Free || ad->audren_buffers[i].state == AudioDriverWaveBufState_Done) {
+				free_buffer = i;
+				break;
+			}
+		}
+		if (free_buffer < 0) {
+			audrenWaitFrame(); // Both buffers queued: wait for the renderer.
+			continue;
+		}
+
 		ad->lock();
 		ad->start_counting_ticks();
-
 		if (!ad->active) {
 			for (unsigned int i = 0; i < ad->buffer_size * ad->channels; i++) {
 				ad->samples_out.write[i] = 0;
@@ -130,39 +147,17 @@ void AudioDriverSwitch::thread_func(void *p_udata) {
 				ad->samples_out.write[i] = ad->samples_in[i] >> 16;
 			}
 		}
-
-		int free_buffer = -1;
-		for (int i = 0; i < 2; i++) {
-			if (ad->audren_buffers[i].state == AudioDriverWaveBufState_Free || ad->audren_buffers[i].state == AudioDriverWaveBufState_Done) {
-				free_buffer = i;
-				break;
-			}
-		}
-
-		if (free_buffer >= 0) {
-			uint8_t *ptr = (uint8_t *)ad->audren_pool_ptr + (free_buffer * ad->audren_buffer_size);
-			memcpy(ptr, ad->samples_out.ptr(), ad->audren_buffer_size);
-			armDCacheFlush(ptr, ad->audren_buffer_size);
-			audrvVoiceAddWaveBuf(&ad->audren_driver, 0, &ad->audren_buffers[free_buffer]);
-			if (!audrvVoiceIsPlaying(&ad->audren_driver, 0)) {
-				audrvVoiceStart(&ad->audren_driver, 0);
-			}
-			audrvUpdate(&ad->audren_driver);
-			audrenWaitFrame();
-			while (ad->audren_buffers[free_buffer].state != AudioDriverWaveBufState_Playing) {
-				audrvUpdate(&ad->audren_driver);
-			}
-		} else {
-			//printf("aud: no free buffer\n");
-			ad->stop_counting_ticks();
-			ad->unlock();
-			OS::get_singleton()->delay_usec(1000);
-			ad->lock();
-			ad->start_counting_ticks();
-		}
-
 		ad->stop_counting_ticks();
 		ad->unlock();
+
+		uint8_t *ptr = (uint8_t *)ad->audren_pool_ptr + (free_buffer * ad->audren_buffer_size);
+		memcpy(ptr, ad->samples_out.ptr(), ad->audren_buffer_size);
+		armDCacheFlush(ptr, ad->audren_buffer_size);
+		audrvVoiceAddWaveBuf(&ad->audren_driver, 0, &ad->audren_buffers[free_buffer]);
+		if (!audrvVoiceIsPlaying(&ad->audren_driver, 0)) {
+			audrvVoiceStart(&ad->audren_driver, 0);
+		}
+		audrvUpdate(&ad->audren_driver);
 	}
 
 	ad->thread_exited = true;

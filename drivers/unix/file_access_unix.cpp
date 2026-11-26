@@ -70,6 +70,12 @@ void FileAccessUnix::check_errors() const {
 	}
 }
 
+#ifdef HORIZON_ENABLED
+// Profiling (--switch-profile): how many SD-card opens, and their total time.
+uint64_t switch_fs_opens = 0;
+uint64_t switch_fs_open_usec = 0;
+#endif
+
 Error FileAccessUnix::_open(const String &p_path, int p_mode_flags) {
 	if (f) {
 		fclose(f);
@@ -116,7 +122,16 @@ Error FileAccessUnix::_open(const String &p_path, int p_mode_flags) {
 		path = path + ".tmp";
 	}
 
+#ifdef HORIZON_ENABLED
+	const uint64_t open_t0 = OS::get_singleton() ? OS::get_singleton()->get_ticks_usec() : 0;
 	f = fopen(path.utf8().get_data(), mode_string);
+	if (OS::get_singleton()) {
+		switch_fs_opens++;
+		switch_fs_open_usec += OS::get_singleton()->get_ticks_usec() - open_t0;
+	}
+#else
+	f = fopen(path.utf8().get_data(), mode_string);
+#endif
 
 	if (f == nullptr) {
 		switch (errno) {
@@ -129,6 +144,13 @@ Error FileAccessUnix::_open(const String &p_path, int p_mode_flags) {
 		}
 		return last_error;
 	}
+
+#ifdef HORIZON_ENABLED
+	// newlib's default stdio buffer is 1 KB, and every refill is a filesystem
+	// IPC round trip on the Switch. Resource loading does many small reads
+	// (mostly sequential within the .pck), so use a 32 KB buffer.
+	setvbuf(f, nullptr, _IOFBF, 32 * 1024);
+#endif
 
 #ifndef HORIZON_ENABLED
 	// Set close on exec to avoid leaking it to subprocesses.
@@ -232,12 +254,26 @@ bool FileAccessUnix::eof_reached() const {
 
 uint8_t FileAccessUnix::get_8() const {
 	ERR_FAIL_COND_V_MSG(!f, 0, "File must be opened before use.");
+#ifdef HORIZON_ENABLED
+	// Godot reads binary resources, scenes and the text .import/.remap stubs a
+	// byte at a time (get_16/get_32 are built from get_8). fread() takes newlib's
+	// FILE lock on every call, which made loading a 15 MB TileSet cost ~15M
+	// locked calls. A FileAccess isn't shared between threads, so read from the
+	// stdio buffer without the lock.
+	const int c = getc_unlocked(f);
+	if (c == EOF) {
+		check_errors();
+		return 0;
+	}
+	return (uint8_t)c;
+#else
 	uint8_t b;
 	if (fread(&b, 1, 1, f) == 0) {
 		check_errors();
 		b = '\0';
 	}
 	return b;
+#endif
 }
 
 uint64_t FileAccessUnix::get_buffer(uint8_t *p_dst, uint64_t p_length) const {

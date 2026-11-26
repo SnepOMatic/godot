@@ -29,6 +29,7 @@
 /**************************************************************************/
 
 #include "resource_loader.h"
+#include "core/switch_profile.h"
 
 #include "core/io/resource_importer.h"
 #include "core/os/file_access.h"
@@ -336,6 +337,7 @@ void ResourceLoader::_remove_from_loading_map_and_thread(const String &p_path, T
 }
 
 RES ResourceLoader::load(const String &p_path, const String &p_type_hint, bool p_no_cache, Error *r_error) {
+	SWITCH_PROFILE_SCOPE("load", p_path);
 	if (r_error) {
 		*r_error = ERR_CANT_OPEN;
 	}
@@ -416,12 +418,52 @@ RES ResourceLoader::load(const String &p_path, const String &p_type_hint, bool p
 		_remove_from_loading_map(local_path);
 	}
 
+#ifdef HORIZON_ENABLED
+	if (!p_no_cache) {
+		_switch_keep_alive(res);
+	}
+#endif
+
 	if (_loaded_callback) {
 		_loaded_callback(res, p_path);
 	}
 
 	return res;
 }
+
+#ifdef HORIZON_ENABLED
+// Switch: games often load() small textures (button prompts, icons) every frame
+// without keeping a reference, so the cache entry dies and the next load decodes
+// and uploads the image again (~8 ms each on the Switch). Keep the most recently
+// loaded small textures referenced so repeated loads hit ResourceCache.
+static const int SWITCH_KEEP_ALIVE_COUNT = 256;
+static const int SWITCH_KEEP_ALIVE_MAX_PIXELS = 512 * 512;
+static RES switch_keep_alive[SWITCH_KEEP_ALIVE_COUNT];
+static int switch_keep_alive_next = 0;
+static Mutex switch_keep_alive_mutex;
+
+void ResourceLoader::_switch_keep_alive(const RES &p_res) {
+	if (p_res.is_null() || !p_res->is_class("Texture")) {
+		return;
+	}
+	Resource *r = const_cast<Resource *>(p_res.ptr());
+	const int w = r->call("get_width");
+	const int h = r->call("get_height");
+	if (w <= 0 || h <= 0 || w * h > SWITCH_KEEP_ALIVE_MAX_PIXELS) {
+		return;
+	}
+	MutexLock lock(switch_keep_alive_mutex);
+	switch_keep_alive[switch_keep_alive_next] = p_res;
+	switch_keep_alive_next = (switch_keep_alive_next + 1) % SWITCH_KEEP_ALIVE_COUNT;
+}
+
+void ResourceLoader::switch_clear_keep_alive() {
+	MutexLock lock(switch_keep_alive_mutex);
+	for (int i = 0; i < SWITCH_KEEP_ALIVE_COUNT; i++) {
+		switch_keep_alive[i] = RES();
+	}
+}
+#endif
 
 bool ResourceLoader::exists(const String &p_path, const String &p_type_hint) {
 	String local_path;
