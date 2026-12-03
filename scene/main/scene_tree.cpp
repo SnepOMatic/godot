@@ -1424,7 +1424,22 @@ void SceneTree::_update_root_rect() {
 		VisualServer::get_singleton()->black_bars_set_margins(0, 0, 0, 0);
 	}
 
-	switch (stretch_mode) {
+	StretchMode effective_mode = stretch_mode;
+#ifdef __SWITCH__
+	// [Switch] The screen is 1280x720 at most. "viewport" stretch renders the whole
+	// frame at the project's base size and scales it down: a 1080p project rendered
+	// 2.25x the pixels it can show. When the base size is larger than the on-screen
+	// area, render at screen size the way "2d" does (same layout coordinates).
+	// Low-res / pixel-art projects (base <= screen) keep "viewport".
+	if (effective_mode == STRETCH_MODE_VIEWPORT) {
+		const Size2 base = (viewport_size / stretch_scale).floor();
+		if (base.x * base.y > screen_size.x * screen_size.y) {
+			effective_mode = STRETCH_MODE_2D;
+		}
+	}
+#endif
+
+	switch (effective_mode) {
 		case STRETCH_MODE_DISABLED: {
 			// Already handled above
 		} break;
