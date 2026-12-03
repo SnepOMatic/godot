@@ -8,11 +8,16 @@
 #include <malloc.h>
 #include <netinet/in.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 #include "core/config/project_settings.h"
 #include "core/os/main_loop.h"
 #include "core/string/print_string.h"
 #include "main/main.h"
+#include "scene/3d/camera_3d.h"
+#include "scene/3d/mesh_instance_3d.h"
+#include "scene/3d/skeleton_3d.h"
+#include "scene/animation/animation_player.h"
 #include "scene/main/scene_tree.h"
 #include "scene/main/window.h"
 #include "servers/display/display_server.h"
@@ -267,6 +272,52 @@ extern "C" void switch_log_flush(void); // core/io/logger.cpp
 extern "C" void deko3d_wait_idle_for_exit(void) __attribute__((weak)); // deko3d driver (absent in GL-only builds)
 void switch_clocks_shutdown(); // godot_switch.cpp (switch_clocks.h)
 
+// SWITCH_DUMP_TREE=<seconds>: log the scene tree once, that long after start, with
+// what decides whether 3D meshes render (visibility, layers, AABB, skeleton/skin,
+// bone-weight vertex format). For "this object doesn't show up" reports.
+static void _switch_dump_node(Node *p_node, int p_depth, int &r_lines) {
+	if (!p_node || r_lines > 4000) {
+		return;
+	}
+	r_lines++;
+	String s = String("  ").repeat(p_depth) + String(p_node->get_name()) + " <" + p_node->get_class() + ">";
+	if (Node3D *n3 = Object::cast_to<Node3D>(p_node)) {
+		s += vformat(" vis=%d/%d pos=%s", (int)n3->is_visible(), (int)n3->is_visible_in_tree(), n3->get_global_position());
+	}
+	if (VisualInstance3D *vi = Object::cast_to<VisualInstance3D>(p_node)) {
+		s += vformat(" layers=0x%x aabb=%s", (int64_t)vi->get_layer_mask(), vi->get_aabb());
+	}
+	if (GeometryInstance3D *gi = Object::cast_to<GeometryInstance3D>(p_node)) {
+		s += vformat(" vrange=%s..%s xaabb=%s", gi->get_visibility_range_begin(), gi->get_visibility_range_end(), gi->get_custom_aabb());
+	}
+	if (MeshInstance3D *mi = Object::cast_to<MeshInstance3D>(p_node)) {
+		Ref<Mesh> m = mi->get_mesh();
+		s += vformat(" skel='%s' skin=%d", String(mi->get_skeleton_path()), (int)mi->get_skin().is_valid());
+		if (m.is_valid()) {
+			s += vformat(" mesh=%s surfaces=%d blendshapes=%d", m->get_class(), m->get_surface_count(), m->get_blend_shape_count());
+			for (int i = 0; i < m->get_surface_count() && i < 4; i++) {
+				const uint64_t fmt = m->surface_get_format(i);
+				s += vformat(" [s%d fmt=0x%x bones=%d]", i, (int64_t)fmt, (int)((fmt & Mesh::ARRAY_FORMAT_BONES) != 0));
+			}
+		} else {
+			s += " mesh=null";
+		}
+	}
+	if (Skeleton3D *sk = Object::cast_to<Skeleton3D>(p_node)) {
+		s += vformat(" bones=%d", sk->get_bone_count());
+	}
+	if (AnimationPlayer *ap = Object::cast_to<AnimationPlayer>(p_node)) {
+		s += vformat(" playing=%d current='%s' autoplay='%s'", (int)ap->is_playing(), String(ap->get_current_animation()), String(ap->get_autoplay()));
+	}
+	if (Camera3D *cam = Object::cast_to<Camera3D>(p_node)) {
+		s += vformat(" current=%d cull=0x%x near=%s far=%s", (int)cam->is_current(), (int64_t)cam->get_cull_mask(), cam->get_near(), cam->get_far());
+	}
+	print_line("[tree] " + s);
+	for (int i = 0; i < p_node->get_child_count(); i++) {
+		_switch_dump_node(p_node->get_child(i), p_depth + 1, r_lines);
+	}
+}
+
 void OS_Switch::run() {
 	if (!main_loop) {
 		return;
@@ -274,12 +325,32 @@ void OS_Switch::run() {
 
 	main_loop->initialize();
 
+	const char *dump_env = getenv("SWITCH_DUMP_TREE");
+	const uint64_t dump_at_msec = dump_env && dump_env[0] ? get_ticks_msec() + (uint64_t)atoi(dump_env) * 1000 : 0;
+	bool dump_done = !dump_at_msec;
+
 	uint64_t mem_report_next = 0;
+	// Memory line: the heap also backs every deko3d memblock (GPU memory), so a
+	// leak anywhere shows here before an out-of-memory abort. Once at startup,
+	// then every 10 s only with SWITCH_MEM_REPORT=1: mallinfo() walks the whole
+	// heap, ~145 ms on a fragmented one (KFS), so it was a 10-second hitch.
+	const char *mem_report_env = getenv("SWITCH_MEM_REPORT");
+	const bool mem_report_periodic = mem_report_env && mem_report_env[0] == '1';
+	bool mem_report_done = false;
 	while (switch_exit_main_loop()) {
-		// Memory line every 10 s: the heap also backs every deko3d memblock (GPU
-		// memory), so a leak anywhere shows here before an out-of-memory abort.
 		const uint64_t now = get_ticks_msec();
-		if (now >= mem_report_next) {
+		if (!dump_done && now >= dump_at_msec) {
+			dump_done = true;
+			SceneTree *tree = SceneTree::get_singleton();
+			if (tree && tree->get_root()) {
+				int lines = 0;
+				print_line("[tree] ---- scene tree dump (SWITCH_DUMP_TREE) ----");
+				_switch_dump_node(tree->get_root(), 0, lines);
+				print_line(vformat("[tree] ---- %d nodes ----", lines));
+			}
+		}
+		if (!mem_report_done && now >= mem_report_next) {
+			mem_report_done = !mem_report_periodic;
 			mem_report_next = now + 10000;
 			extern char *fake_heap_start;
 			extern char *fake_heap_end;

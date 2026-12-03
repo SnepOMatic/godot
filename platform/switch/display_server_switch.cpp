@@ -11,6 +11,7 @@
 #include "main/performance.h"
 #include "os_switch.h"
 #include "switch_clocks.h"
+#include "switch_keymap.h"
 #include "servers/display/native_menu.h"
 #include "servers/rendering/rendering_server.h"
 
@@ -181,6 +182,14 @@ void DisplayServerSwitch::_process_touch() {
 	last_touch_state = state;
 }
 
+Point2i DisplayServerSwitch::mouse_get_position() const {
+	return switch_keymap_mouse_position();
+}
+
+BitField<MouseButtonMask> DisplayServerSwitch::mouse_get_button_state() const {
+	return switch_keymap_mouse_buttons();
+}
+
 void DisplayServerSwitch::process_events() {
 	if (joypad) {
 		joypad->process();
@@ -198,6 +207,8 @@ void DisplayServerSwitch::process_events() {
 		}
 		last_mode = mode;
 	}
+	// Boost lost on sleep/resume, auto-sleep during long shader compiles.
+	switch_clocks_poll(mode == AppletOperationMode_Console);
 
 	// --switch-perf: periodic frame-cost breakdown for diagnosing whether a
 	// game is limited by scripts, physics, or rendering submission.

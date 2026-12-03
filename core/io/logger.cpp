@@ -247,13 +247,14 @@ void RotatedFileLogger::logv(const char *p_format, va_list p_list, bool p_err) {
 		}
 
 #ifdef HORIZON_ENABLED
-		// [Switch fork] Errors at once, the rest at most every 250 ms: a flush to
-		// the SD card costs milliseconds, so flushing every print made games that
-		// print each frame crawl, while never flushing loses the lines before a
-		// crash.
+		// [Switch fork] Flush at most every 250 ms, errors included: a flush to the
+		// SD card costs about a millisecond, so games that print (or hit an engine
+		// error) every frame crawled.
+		// The crash handler and HOME -> Close call switch_log_flush(), so
+		// the lines before a crash or exit are still written.
 		static uint64_t s_last_flush_usec = 0;
 		const uint64_t now_usec = OS::get_singleton() ? OS::get_singleton()->get_ticks_usec() : 0;
-		if (p_err || now_usec - s_last_flush_usec >= 250000) {
+		if (now_usec - s_last_flush_usec >= 250000) {
 			file->flush();
 			s_last_flush_usec = now_usec;
 		}

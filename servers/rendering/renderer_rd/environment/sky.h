@@ -267,6 +267,12 @@ public:
 		ReflectionData reflection;
 		bool dirty = false;
 		int processing_layer = 0;
+		// [Switch] Amortized realtime radiance update (see update_radiance_buffers):
+		// the step of the current multi-frame update (-1: idle), and whether the
+		// current radiance texture has had its first (full, single-frame) update.
+		int amort_step = -1;
+		bool amort_primed = false;
+		RID amort_radiance;
 		Sky *dirty_list = nullptr;
 		float baked_exposure = 1.0;
 

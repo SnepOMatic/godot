@@ -48,6 +48,25 @@
 
 #define PRELOAD_PIPELINES_ON_SURFACE_CACHE_CONSTRUCTION 1
 
+// [Switch fork] The per-element loops below (fill render list, fill instance
+// data, render list) chase element -> surface cache -> owner instance, and on the
+// Switch's A57 every hop is a cache miss: with 10k draws a frame in one game, the CPU
+// sat on those loads. Prefetch two stages ahead: the element 8 ahead, and the
+// owner of the element 4 ahead (whose pointer is in cache by then).
+#if defined(__GNUC__) || defined(__clang__)
+#define RFM_PREFETCH(m_ptr) __builtin_prefetch((const void *)(m_ptr))
+#else
+#define RFM_PREFETCH(m_ptr) ((void)0)
+#endif
+#define RFM_PREFETCH_INSTANCE(m_inst)                    \
+	do {                                                 \
+		const char *_rfm_p = (const char *)(m_inst);     \
+		RFM_PREFETCH(_rfm_p);                            \
+		RFM_PREFETCH(_rfm_p + 64);                       \
+		RFM_PREFETCH(_rfm_p + 128);                      \
+		RFM_PREFETCH(_rfm_p + 192);                      \
+	} while (0)
+
 using namespace RendererSceneRenderImplementation;
 
 RendererRD::ForwardID RenderForwardMobile::ForwardIDStorageMobile::allocate_forward_id(RendererRD::ForwardIDType p_type) {
@@ -2105,6 +2124,13 @@ void RenderForwardMobile::_fill_instance_data(RenderListType p_render_list, uint
 		scene_state.curr_gpu_ptr[p_render_list] = reinterpret_cast<SceneState::InstanceData *>(scene_state.instance_buffer[p_render_list].map_raw_for_upload(0u));
 	}
 	for (uint32_t i = 0; i < element_total; i++) {
+		if (i + 8 < element_total) {
+			RFM_PREFETCH(rl->elements[i + 8 + p_offset]);
+		}
+		if (i + 4 < element_total) {
+			const GeometryInstanceSurfaceDataCache *ahead = rl->elements[i + 4 + p_offset];
+			RFM_PREFETCH_INSTANCE(ahead->owner);
+		}
 		GeometryInstanceSurfaceDataCache *surface = rl->elements[i + p_offset];
 		GeometryInstanceForwardMobile *inst = surface->owner;
 
@@ -2205,7 +2231,15 @@ void RenderForwardMobile::_fill_render_list(RenderListType p_render_list, const 
 
 	//fill list
 
-	for (int i = 0; i < (int)p_render_data->instances->size(); i++) {
+	const int instance_total = (int)p_render_data->instances->size();
+	for (int i = 0; i < instance_total; i++) {
+		if (i + 8 < instance_total) {
+			RFM_PREFETCH_INSTANCE((*p_render_data->instances)[i + 8]);
+		}
+		if (i + 4 < instance_total) {
+			// Its surface caches (their sort keys are written below).
+			RFM_PREFETCH(static_cast<GeometryInstanceForwardMobile *>((*p_render_data->instances)[i + 4])->surface_caches);
+		}
 		GeometryInstanceForwardMobile *inst = static_cast<GeometryInstanceForwardMobile *>((*p_render_data->instances)[i]);
 
 		Vector3 center = inst->transform.origin;
@@ -2453,6 +2487,13 @@ void RenderForwardMobile::_render_list_template(RenderingDevice::DrawListID p_dr
 	bool shadow_pass = (p_params->pass_mode == PASS_MODE_SHADOW) || (p_params->pass_mode == PASS_MODE_SHADOW_DP);
 
 	for (uint32_t i = p_from_element; i < p_to_element; i++) {
+		if (i + 8 < p_to_element) {
+			RFM_PREFETCH(p_params->elements[i + 8]);
+			RFM_PREFETCH((const char *)p_params->elements[i + 8] + 64);
+		}
+		if (i + 4 < p_to_element) {
+			RFM_PREFETCH_INSTANCE(p_params->elements[i + 4]->owner);
+		}
 		const GeometryInstanceSurfaceDataCache *surf = p_params->elements[i];
 		const RenderElementInfo &element_info = p_params->element_info[i];
 		const GeometryInstanceForwardMobile *inst = surf->owner;

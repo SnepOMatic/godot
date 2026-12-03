@@ -343,7 +343,9 @@ RendererCompositorRD::RendererCompositorRD() {
 			// SSBO reads page-faulted the GPU); uam3 binaries lack them (safe to delete).
 			// "uam5": uam's scheduler, small-array lowering and if-conversion on by
 			// default; uam4 binaries were compiled without them (safe to delete).
-			shader_cache_user_dir = "sdmc:/switch/godot4/uam5";
+			// "uam6": zero-trip uint loops (disabled light loops) are deleted
+			// (loop_analysis.cpp fix); uam5 binaries kept them (safe to delete).
+			shader_cache_user_dir = "sdmc:/switch/godot4/uam6";
 			{
 				// Diagnosis shaders (DEKO3D_BAKE_SHOW, see the deko3d baker) get their
 				// own cache, so they never mix with the real one.

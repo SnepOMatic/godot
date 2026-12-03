@@ -1047,19 +1047,8 @@ Error ProjectSettings::_load_settings_text(const String &p_path) {
 }
 
 Error ProjectSettings::_load_settings_text_or_binary(const String &p_text_path, const String &p_bin_path) {
-	// Attempt first to load the binary project.godot file.
-	Error err = _load_settings_binary(p_bin_path);
-	if (err == OK) {
-		return OK;
-	} else if (err != ERR_FILE_NOT_FOUND) {
-		// If the file exists but can't be loaded, we want to know it.
-		ERR_PRINT(vformat("Couldn't load file '%s', error code %d.", p_bin_path, err));
-	}
-
-	// Fallback to text-based project.godot file if binary was not found.
-	err = _load_settings_text(p_text_path);
-	if (err == OK) {
 #ifndef DISABLE_DEPRECATED
+	auto apply_pre_4_6_compat = [this]() {
 		const PackedStringArray features = get_setting("application/config/features");
 		for (const String &feat : features) {
 			if (feat.contains_char('.') && feat.get_slice_count(".") == 2) {
@@ -1073,6 +1062,29 @@ Error ProjectSettings::_load_settings_text_or_binary(const String &p_text_path, 
 				break;
 			}
 		}
+	};
+#endif
+
+	// Attempt first to load the binary project.godot file.
+	Error err = _load_settings_binary(p_bin_path);
+	if (err == OK) {
+#ifndef DISABLE_DEPRECATED
+		// [Switch fork] Exported games (project.binary) made with an older 4.x run on
+		// this runtime too: without the compat their skinned MeshInstance3Ds lose the
+		// implicit ".." skeleton path and draw unskinned.
+		apply_pre_4_6_compat();
+#endif
+		return OK;
+	} else if (err != ERR_FILE_NOT_FOUND) {
+		// If the file exists but can't be loaded, we want to know it.
+		ERR_PRINT(vformat("Couldn't load file '%s', error code %d.", p_bin_path, err));
+	}
+
+	// Fallback to text-based project.godot file if binary was not found.
+	err = _load_settings_text(p_text_path);
+	if (err == OK) {
+#ifndef DISABLE_DEPRECATED
+		apply_pre_4_6_compat();
 #endif
 		return OK;
 	} else if (err != ERR_FILE_NOT_FOUND) {

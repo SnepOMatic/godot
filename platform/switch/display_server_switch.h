@@ -156,10 +156,16 @@ public:
 	void tts_resume() override {}
 	void tts_stop() override {}
 
-	void mouse_set_mode(DisplayServerEnums::MouseMode p_mode) override {}
+	// No real mouse; the keymap's mouse emulation (switch_keymap.h) sends the
+	// events. Remember the mode so games that only aim while the mouse is
+	// captured (Input.mouse_mode == MOUSE_MODE_CAPTURED) see what they set.
+	DisplayServerEnums::MouseMode mouse_mode = DisplayServerEnums::MOUSE_MODE_VISIBLE;
+	void mouse_set_mode(DisplayServerEnums::MouseMode p_mode) override { mouse_mode = p_mode; }
+	DisplayServerEnums::MouseMode mouse_get_mode() const override { return mouse_mode; }
 	void mouse_set_mode_override(DisplayServerEnums::MouseMode p_mode) override {}
 	void mouse_set_mode_override_enabled(bool p_override_enabled) override {}
-	Point2i mouse_get_position() const override { return Point2i(); }
+	Point2i mouse_get_position() const override;
+	BitField<MouseButtonMask> mouse_get_button_state() const override;
 	void clipboard_set(const String &p_text) override {}
 	void clipboard_set_primary(const String &p_text) override {}
 

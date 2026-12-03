@@ -503,9 +503,32 @@ void JoltBody3D::_sleep_allowed_changed() {
 	wake_up();
 }
 
+#ifdef __SWITCH__
+#include <stdlib.h>
+// [Switch] --switch-physics below 60 Hz sets SWITCH_FORCE_CCD: fast bodies move
+// twice as far per tick, and an item may drop through thin floors.
+// Continuous collision (LinearCast) on every moving body; Jolt only sweeps
+// a body that moves a large part of its size in one step, so it is cheap.
+static bool _switch_force_ccd() {
+	static int force = -1;
+	if (force < 0) {
+		const char *e = getenv("SWITCH_FORCE_CCD");
+		force = (e && *e && *e != '0') ? 1 : 0;
+	}
+	return force != 0;
+}
+#else
+static bool _switch_force_ccd() {
+	return false;
+}
+#endif
+
 JoltBody3D::JoltBody3D() :
 		JoltShapedObject3D(OBJECT_TYPE_BODY),
 		call_queries_element(this) {
+	if (_switch_force_ccd()) {
+		jolt_settings->mMotionQuality = JPH::EMotionQuality::LinearCast;
+	}
 }
 
 JoltBody3D::~JoltBody3D() {
@@ -1183,7 +1206,7 @@ bool JoltBody3D::is_ccd_enabled() const {
 }
 
 void JoltBody3D::set_ccd_enabled(bool p_enabled) {
-	const JPH::EMotionQuality motion_quality = p_enabled ? JPH::EMotionQuality::LinearCast : JPH::EMotionQuality::Discrete;
+	const JPH::EMotionQuality motion_quality = (p_enabled || _switch_force_ccd()) ? JPH::EMotionQuality::LinearCast : JPH::EMotionQuality::Discrete;
 
 	if (!in_space()) {
 		jolt_settings->mMotionQuality = motion_quality;

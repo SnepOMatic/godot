@@ -130,6 +130,16 @@ calculate_iterations(ir_rvalue *from, ir_rvalue *to, ir_rvalue *increment,
    bool valid_loop = false;
 
    for (unsigned i = 0; i < ARRAY_SIZE(bias); i++) {
+      /* [deko3d] A negative iteration count is meaningless, and for uint
+       * counters unsigned(-1) wraps to 0xFFFFFFFF: with a zero trip count
+       * (for (uint i = 0u; i < 0u; i++), every disabled light loop in Godot's
+       * scene shaders) the -1 candidate then "satisfies" the exit test, so
+       * the loop was reported as unbounded and never deleted - its body
+       * still cost thousands of instructions and set the register count.
+       */
+      if (iter_value + bias[i] < 0)
+         continue;
+
       /* Increment may be of type int, uint or float. */
       switch (increment->type->base_type) {
       case GLSL_TYPE_INT:

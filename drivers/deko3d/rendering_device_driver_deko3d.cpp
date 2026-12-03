@@ -556,13 +556,18 @@ void RenderingDeviceDriverDeko3d::_defer_destroy(GpuAlloc &p_mem) {
 // memblocks out of the same heap as everything else).
 void RenderingDeviceDriverDeko3d::_dbg_mem_account(int64_t p_delta, const char *p_what) {
 	dbg_mem_total += p_delta;
+	(void)p_what;
+#ifdef DEKO3D_DIAG
+	// Only when a new high-water mark is reached: mallinfo() walks the whole heap
+	// and a total oscillating across a 32 MB boundary used to call it per frame.
 	const int64_t step = 32ll << 20;
-	if (dbg_mem_total / step != dbg_mem_logged_step) {
+	if (dbg_mem_total / step > dbg_mem_logged_step) {
 		dbg_mem_logged_step = dbg_mem_total / step;
 		struct mallinfo mi = mallinfo();
 		DK_DIAG_LOG(vformat("deko3d: MEMTOTAL %d MB (last: %s %d KB) heap_used=%d MB heap_free=%d MB", dbg_mem_total >> 20, p_what, p_delta / 1024,
 				(int64_t)mi.uordblks >> 20, (int64_t)mi.fordblks >> 20));
 	}
+#endif
 }
 
 void RenderingDeviceDriverDeko3d::_process_deferred_destroys(bool p_all) {
@@ -1084,6 +1089,20 @@ RDD::TextureID RenderingDeviceDriverDeko3d::texture_create(const TextureFormat &
 			!ti->is_depth && !_deko3d_is_block_compressed(p_format.format) && p_format.texture_type != TEXTURE_TYPE_3D) {
 		// (3D images: deko3d rejects Usage2DEngine for them.)
 		flags |= DkImageFlags_Usage2DEngine;
+	}
+	// Maxwell framebuffer compression for render targets (DEKO3D_HWCOMP=1: depth
+	// only, =2: depth + color). Saves memory bandwidth in heavy passes; the
+	// image gets a compressed memory kind and big-page alignment (see deko3d's
+	// pickImageMemoryKind). Off by default until verified per game.
+	if ((flags & DkImageFlags_UsageRender) && !(flags & DkImageFlags_UsageLoadStore)) { // (no compression for shader image stores)
+		static int hwcomp = -1;
+		if (hwcomp < 0) {
+			const char *e = getenv("DEKO3D_HWCOMP");
+			hwcomp = e ? atoi(e) : 0;
+		}
+		if (hwcomp >= (ti->is_depth ? 1 : 2)) {
+			flags |= DkImageFlags_HwCompression;
+		}
 	}
 	ti->dk_flags = flags;
 	ti->dk_type = _deko3d_image_type(p_format.texture_type);
@@ -2013,7 +2032,7 @@ void RenderingDeviceDriverDeko3d::_prof_timestamp(DkCmdBuf p_cmd, uint32_t p_ind
 // Capture frame only: fence each draw with full barriers and timestamps, so its own
 // GPU time can be read back (draws then don't overlap, so the sum exceeds the pass).
 void RenderingDeviceDriverDeko3d::_prof_draw_begin(CommandBufferInfo *p_cbi) {
-	if (!prof_capturing || prof_draw_list.size() >= PROF_MAX_DRAWS) {
+	if (!prof_capturing || !prof_capture_draws || prof_draw_list.size() >= PROF_MAX_DRAWS) {
 		return;
 	}
 	DkCmdBuf cmd = p_cbi->pool->cmdbuf;
@@ -2022,7 +2041,7 @@ void RenderingDeviceDriverDeko3d::_prof_draw_begin(CommandBufferInfo *p_cbi) {
 }
 
 void RenderingDeviceDriverDeko3d::_prof_draw_end(CommandBufferInfo *p_cbi, uint32_t p_count, uint32_t p_instances, bool p_indexed) {
-	if (!prof_capturing || prof_draw_list.size() >= PROF_MAX_DRAWS) {
+	if (!prof_capturing || !prof_capture_draws || prof_draw_list.size() >= PROF_MAX_DRAWS) {
 		return;
 	}
 	DkCmdBuf cmd = p_cbi->pool->cmdbuf;
@@ -2056,8 +2075,8 @@ void RenderingDeviceDriverDeko3d::_prof_gpu_report(dk::Queue &p_queue) {
 		const uint64_t b = ts[(i * 2) * 2 + 1], e = ts[(i * 2 + 1) * 2 + 1];
 		const double ms = e > b ? ticks_ms(e - b) : 0.0;
 		total += ms;
-		lines += vformat("\n  pass %2d @%6.2f ms: %4dx%-4d colors=%d fmt0=%d depth=%d%s draws=%3d  GPU %.2f ms",
-				(int)i, b > first ? ticks_ms(b - first) : 0.0, pp.w, pp.h, pp.colors, pp.fmt0, (int)pp.depth, pp.swapchain ? " SWAPCHAIN" : "", (int)pp.draws, ms);
+		lines += vformat("\n  pass %2d @%6.2f ms: %4dx%-4d colors=%d fmt0=%d depth=%d%s draws=%4d  GPU %6.2f ms  %s",
+				(int)i, b > first ? ticks_ms(b - first) : 0.0, pp.w, pp.h, pp.colors, pp.fmt0, (int)pp.depth, pp.swapchain ? " SWAPCHAIN" : "", (int)pp.draws, ms, pp.label);
 	}
 	const uint64_t last_end = ts[((prof_pass_list.size() - 1) * 2 + 1) * 2 + 1];
 	print_line(vformat("deko3d PROF GPU: %d passes, %.2f ms inside passes, %.2f ms first-begin to last-end:%s",
@@ -2299,15 +2318,18 @@ bool RenderingDeviceDriverDeko3d::command_buffer_begin(CommandBufferID p_cmd_buf
 	_prof_gpu_begin(cbi);
 	if (prof_capture_next) {
 		prof_capture_next = false;
-		// The GPU capture frame (a full barrier + timestamps around every draw)
-		// crashed busy 3D frames (Disc Golf City, 500+ draws); opt-in only:
-		// DEKO3D_PROFILE=2. DEKO3D_PROFILE=1 keeps the per-60-frame CPU summary.
+		// DEKO3D_PROFILE=1: per-60-frame CPU/GPU summary only.
+		// DEKO3D_PROFILE=2: also GPU-time each render pass of one frame per period
+		//   (two timestamps per pass; passes already end in a full barrier).
+		// DEKO3D_PROFILE=3: also fence and time every draw of that frame (a full
+		//   barrier around each draw; crashed busy 3D frames, Disc Golf City).
 		static int capture = -1;
 		if (capture < 0) {
 			const char *e = getenv("DEKO3D_PROFILE");
-			capture = (e && atoi(e) >= 2) ? 1 : 0;
+			capture = e ? atoi(e) : 0;
 		}
-		prof_capturing = capture != 0;
+		prof_capturing = capture >= 2;
+		prof_capture_draws = capture >= 3;
 		prof_pass_list.clear();
 		prof_draw_list.clear();
 	}
@@ -2322,7 +2344,9 @@ bool RenderingDeviceDriverDeko3d::command_buffer_begin(CommandBufferID p_cmd_buf
 		cbi->cmp_sets[k] = nullptr;
 	}
 	cbi->gfx_tex_dirty = true;
+	cbi->gfx_sets_checked = false;
 	cbi->cmp_tex_dirty = true;
+	cbi->cmp_sets_checked = false;
 	if (dbg_cb_events < 80) {
 		dbg_cb_events++;
 		DK_DIAG_LOG(vformat("deko3d: CB begin cb=%d pool=%d", (int64_t)cbi, (int64_t)cbi->pool));
@@ -3559,6 +3583,9 @@ void RenderingDeviceDriverDeko3d::command_begin_render_pass(CommandBufferID p_cm
 			pp.fmt0 = ti0 ? (int)ti0->godot_format : -1;
 		}
 		pp.draws_start = dbg_sum_draws;
+		for (uint32_t li = 0; li < prof_label_stack.size(); li++) { // "outer > inner"
+			pp.label += (li ? " > " : "") + prof_label_stack[li];
+		}
 		_prof_timestamp(cmd, prof_pass_list.size() * 2);
 		prof_pass_list.push_back(pp);
 	}
@@ -3864,6 +3891,7 @@ void RenderingDeviceDriverDeko3d::command_bind_render_pipeline(CommandBufferID p
 	dkCmdBufBindShaders(cbi->pool->cmdbuf, DkStageFlag_GraphicsMask, shader_ptrs, shader_count);
 	cbi->gfx_shader = pi->shader;
 	cbi->gfx_tex_dirty = true;
+	cbi->gfx_sets_checked = false;
 	if (pi->spec_addr) {
 		// This pipeline's specialization-constant values (see SPEC_CONSTANT_UBO_BINDING).
 		dkCmdBufBindUniformBuffer(cbi->pool->cmdbuf, DkStage_Vertex, SPEC_CONSTANT_UBO_BINDING, pi->spec_addr, SPEC_CONSTANT_BLOCK_SIZE);
@@ -3970,10 +3998,11 @@ void RenderingDeviceDriverDeko3d::command_bind_render_uniform_sets(CommandBuffer
 		if (p_first_set_index + s < MAX_BOUND_SETS) {
 			cbi->gfx_sets[p_first_set_index + s] = us;
 			cbi->gfx_tex_dirty = true;
+			cbi->gfx_sets_checked = false;
 		}
 	}
 }
-bool RenderingDeviceDriverDeko3d::_draw_resources_ok(CommandBufferInfo *p_cbi, const ShaderInfo *p_shader, UniformSetInfo *const *p_sets, bool p_indexed, bool p_compute) {
+bool RenderingDeviceDriverDeko3d::_draw_resources_ok(CommandBufferInfo *p_cbi, const ShaderInfo *p_shader, UniformSetInfo *const *p_sets, bool p_indexed, bool p_compute, bool &r_sets_checked) {
 	if (p_shader == nullptr) {
 		return false;
 	}
@@ -3988,7 +4017,10 @@ bool RenderingDeviceDriverDeko3d::_draw_resources_ok(CommandBufferInfo *p_cbi, c
 			missing = "index buffer";
 		}
 	}
-	for (int s = 0; !missing && s < p_shader->reflection.uniform_sets.size(); s++) {
+	// The set walk below costs ~0.3 us a draw and only changes when a shader or
+	// set is bound, so it runs once per binding change (KFS: 10k draws a frame).
+	const bool check_sets = !missing && !r_sets_checked;
+	for (int s = 0; check_sets && !missing && s < p_shader->reflection.uniform_sets.size(); s++) {
 		const Vector<ShaderUniform> &set = p_shader->reflection.uniform_sets[s];
 		for (int k = 0; k < set.size(); k++) {
 			const ShaderUniform &su = set[k];
@@ -4016,6 +4048,9 @@ bool RenderingDeviceDriverDeko3d::_draw_resources_ok(CommandBufferInfo *p_cbi, c
 		}
 	}
 	if (!missing) {
+		if (check_sets) {
+			r_sets_checked = true;
+		}
 		return true;
 	}
 	// Report each (shader, what) once.
@@ -4052,7 +4087,7 @@ void RenderingDeviceDriverDeko3d::command_render_draw(CommandBufferID p_cmd_buff
 		dbg_sum_draws_skipped++;
 		return;
 	}
-	if (!_draw_resources_ok(cbi, cbi->gfx_shader, cbi->gfx_sets, false, false)) {
+	if (!_draw_resources_ok(cbi, cbi->gfx_shader, cbi->gfx_sets, false, false, cbi->gfx_sets_checked)) {
 		dbg_sum_draws_skipped++;
 		return;
 	}
@@ -4091,7 +4126,7 @@ void RenderingDeviceDriverDeko3d::command_render_draw_indexed(CommandBufferID p_
 		dbg_sum_draws_skipped++;
 		return;
 	}
-	if (!_draw_resources_ok(cbi, cbi->gfx_shader, cbi->gfx_sets, true, false)) {
+	if (!_draw_resources_ok(cbi, cbi->gfx_shader, cbi->gfx_sets, true, false, cbi->gfx_sets_checked)) {
 		dbg_sum_draws_skipped++;
 		return;
 	}
@@ -4362,7 +4397,7 @@ void RenderingDeviceDriverDeko3d::_specialize_pipeline(PipelineInfo *p_pipeline,
 	si->spec_variants[defines] = var;
 
 	const uint64_t t0 = OS::get_singleton()->get_ticks_usec();
-	const String key = (si->name + "|" + itos((int64_t)si->spec_glsl_hash) + "|" + defines + "|" + _deko3d_spec_env_tag() + "|spec3").md5_text(); // spec2: SSBO bounds checks; spec3: scheduler etc. by default.
+	const String key = (si->name + "|" + itos((int64_t)si->spec_glsl_hash) + "|" + defines + "|" + _deko3d_spec_env_tag() + "|spec4").md5_text(); // spec2: SSBO bounds checks; spec3: scheduler etc. by default; spec4: dead uint loops removed.
 	const String cache_dir = "sdmc:/switch/godot4/spec";
 	const String cache_path = cache_dir.path_join(key + ".dkspec");
 
@@ -4558,6 +4593,7 @@ void RenderingDeviceDriverDeko3d::command_bind_compute_pipeline(CommandBufferID 
 		dkCmdBufBindShaders(cbi->pool->cmdbuf, DkStageFlag_Compute, shader_ptrs, 1);
 		cbi->cmp_shader = pi->shader;
 		cbi->cmp_tex_dirty = true;
+		cbi->cmp_sets_checked = false;
 		if (pi->spec_addr) {
 			dkCmdBufBindUniformBuffer(cbi->pool->cmdbuf, DkStage_Compute, SPEC_CONSTANT_UBO_BINDING, pi->spec_addr, SPEC_CONSTANT_BLOCK_SIZE);
 		}
@@ -4579,6 +4615,7 @@ void RenderingDeviceDriverDeko3d::command_bind_compute_uniform_sets(CommandBuffe
 		if (p_first_set_index + s < MAX_BOUND_SETS) {
 			cbi->cmp_sets[p_first_set_index + s] = us;
 			cbi->cmp_tex_dirty = true;
+			cbi->cmp_sets_checked = false;
 		}
 	}
 }
@@ -4590,7 +4627,7 @@ void RenderingDeviceDriverDeko3d::command_compute_dispatch(CommandBufferID p_cmd
 		dbg_sum_dispatches_skipped++;
 		return; // No usable compute shader bound; skip rather than crash at submit.
 	}
-	if (!_draw_resources_ok(cbi, cbi->cmp_shader, cbi->cmp_sets, false, true)) {
+	if (!_draw_resources_ok(cbi, cbi->cmp_shader, cbi->cmp_sets, false, true, cbi->cmp_sets_checked)) {
 		dbg_sum_dispatches_skipped++;
 		return;
 	}
@@ -4727,8 +4764,17 @@ void RenderingDeviceDriverDeko3d::command_timestamp_write(CommandBufferID p_cmd_
 /**** LABELS ****/
 /****************/
 
-void RenderingDeviceDriverDeko3d::command_begin_label(CommandBufferID p_cmd_buffer, const char *p_label_name, const Color &p_color) {}
-void RenderingDeviceDriverDeko3d::command_end_label(CommandBufferID p_cmd_buffer) {}
+// Labels only name render passes in the DEKO3D_PROFILE>=2 pass timing.
+void RenderingDeviceDriverDeko3d::command_begin_label(CommandBufferID p_cmd_buffer, const char *p_label_name, const Color &p_color) {
+	if (_prof_enabled() && prof_label_stack.size() < 32) {
+		prof_label_stack.push_back(p_label_name ? String(p_label_name) : String());
+	}
+}
+void RenderingDeviceDriverDeko3d::command_end_label(CommandBufferID p_cmd_buffer) {
+	if (!prof_label_stack.is_empty()) {
+		prof_label_stack.resize(prof_label_stack.size() - 1);
+	}
+}
 
 /****************/
 /**** DEBUG *****/

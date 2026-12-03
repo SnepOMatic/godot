@@ -9,6 +9,7 @@
 #include "core/input/input_event.h"
 #include "core/input/input_map.h"
 #include "core/os/keyboard.h"
+#include "core/os/os.h"
 #include "core/string/print_string.h"
 
 #include <stdio.h>
@@ -62,6 +63,16 @@ static uint32_t keymap_find_key(const String &p_name) {
 	return (uint32_t)code;
 }
 
+static BitField<MouseButtonMask> g_mouse_buttons;
+
+Point2i switch_keymap_mouse_position() {
+	return Point2i(640, 360); // Centre of the 1280x720 screen.
+}
+
+BitField<MouseButtonMask> switch_keymap_mouse_buttons() {
+	return g_mouse_buttons;
+}
+
 static bool keymap_truthy(const String &p_value) {
 	const String v = p_value.to_lower();
 	return v == "yes" || v == "true" || v == "on" || v == "1";
@@ -106,6 +117,13 @@ void SwitchKeymap::load() {
 			send_joypad = keymap_truthy(value);
 			continue;
 		}
+		if (name.nocasecmp_to("look_speed") == 0) {
+			const float v = value.to_float();
+			if (v > 0.0f) {
+				look_speed = v;
+			}
+			continue;
+		}
 		if (value.is_empty() || value.nocasecmp_to("None") == 0) {
 			continue;
 		}
@@ -120,15 +138,40 @@ void SwitchKeymap::load() {
 			print_line(vformat("[keymap] line %d: unknown Switch button '%s'", line_no, name));
 			continue;
 		}
+		Binding b;
+		b.button = in->button;
+		b.stick = in->stick;
+		b.dir = in->dir;
+		static const char *const look_names[4] = { "LookUp", "LookDown", "LookLeft", "LookRight" };
+		bool special = false;
+		for (int l = 0; l < 4; l++) {
+			if (value.nocasecmp_to(look_names[l]) == 0) {
+				if (in->stick < 0) {
+					print_line(vformat("[keymap] line %d: %s needs a stick direction (e.g. RStickLeft = LookLeft)", line_no, value));
+				} else {
+					b.target = TARGET_LOOK;
+					b.scancode = l;
+					parsed.push_back(b);
+				}
+				special = true;
+				break;
+			}
+		}
+		if (special) {
+			continue;
+		}
+		if (value.nocasecmp_to("MouseLeft") == 0 || value.nocasecmp_to("MouseRight") == 0 || value.nocasecmp_to("MouseMiddle") == 0) {
+			b.target = TARGET_MOUSE_BUTTON;
+			b.scancode = (uint32_t)(value.nocasecmp_to("MouseLeft") == 0 ? MouseButton::LEFT : value.nocasecmp_to("MouseRight") == 0 ? MouseButton::RIGHT
+																																	: MouseButton::MIDDLE);
+			parsed.push_back(b);
+			continue;
+		}
 		const uint32_t sc = keymap_find_key(value);
 		if (sc == 0) {
 			print_line(vformat("[keymap] line %d: unknown key '%s'", line_no, value));
 			continue;
 		}
-		Binding b;
-		b.button = in->button;
-		b.stick = in->stick;
-		b.dir = in->dir;
 		b.scancode = sc;
 		parsed.push_back(b);
 	}
@@ -172,6 +215,25 @@ void SwitchKeymap::_send(Input *p_input, uint32_t p_scancode, bool p_pressed) {
 			ev->set_unicode(p_scancode);
 		}
 	}
+	p_input->parse_input_event(ev);
+}
+
+void SwitchKeymap::_send_mouse_button(Input *p_input, MouseButton p_button, bool p_pressed) {
+	const MouseButtonMask bit = mouse_button_to_mask(p_button);
+	if (p_pressed) {
+		mouse_mask.set_flag(bit);
+	} else {
+		mouse_mask.clear_flag(bit);
+	}
+	g_mouse_buttons = mouse_mask;
+	Ref<InputEventMouseButton> ev;
+	ev.instantiate();
+	ev->set_device(0);
+	ev->set_button_index(p_button);
+	ev->set_pressed(p_pressed);
+	ev->set_button_mask(mouse_mask);
+	ev->set_position(switch_keymap_mouse_position());
+	ev->set_global_position(switch_keymap_mouse_position());
 	p_input->parse_input_event(ev);
 }
 
@@ -221,8 +283,33 @@ void SwitchKeymap::process(Input *p_input, PadState *p_pad) {
 	}
 	const u64 buttons = padGetButtons(p_pad);
 	const HidAnalogStickState sticks[2] = { padGetStickPos(p_pad, 0), padGetStickPos(p_pad, 1) };
+
+	const uint64_t now_usec = OS::get_singleton()->get_ticks_usec();
+	const float dt = look_last_usec ? MIN((now_usec - look_last_usec) / 1000000.0f, 0.1f) : 0.0f;
+	look_last_usec = now_usec;
+	Vector2 look; // Mouse motion this frame, in pixels.
+
 	for (int i = 0; i < bindings.size(); i++) {
 		Binding &b = bindings.write[i];
+		if (b.target == TARGET_LOOK) {
+			// Analog: the stick's deflection in the binding's direction, past a
+			// dead zone, on a squared curve (fine aim near the centre).
+			const HidAnalogStickState &st = sticks[b.stick];
+			float v;
+			switch (b.dir) {
+				case 0: v = st.y / 32767.0f; break;
+				case 1: v = -st.y / 32767.0f; break;
+				case 2: v = -st.x / 32767.0f; break;
+				default: v = st.x / 32767.0f; break;
+			}
+			static constexpr float DEAD = 0.12f;
+			if (v > DEAD) {
+				const float t = MIN((v - DEAD) / (1.0f - DEAD), 1.0f);
+				static const Vector2 look_dirs[4] = { Vector2(0, -1), Vector2(0, 1), Vector2(-1, 0), Vector2(1, 0) };
+				look += look_dirs[b.scancode] * (t * t * look_speed * dt);
+			}
+			continue;
+		}
 		bool now;
 		if (b.stick < 0) {
 			now = (buttons & b.button) != 0;
@@ -240,7 +327,28 @@ void SwitchKeymap::process(Input *p_input, PadState *p_pad) {
 		}
 		if (now != b.held) {
 			b.held = now;
-			_send(p_input, b.scancode, now);
+			if (b.target == TARGET_MOUSE_BUTTON) {
+				_send_mouse_button(p_input, (MouseButton)b.scancode, now);
+			} else {
+				_send(p_input, b.scancode, now);
+			}
 		}
+	}
+
+	look += look_remainder;
+	const Vector2 whole = Vector2((float)(int)look.x, (float)(int)look.y); // Toward zero.
+	look_remainder = look - whole;
+	if (whole != Vector2() && dt > 0.0f) {
+		Ref<InputEventMouseMotion> ev;
+		ev.instantiate();
+		ev->set_device(0);
+		ev->set_position(switch_keymap_mouse_position());
+		ev->set_global_position(switch_keymap_mouse_position());
+		ev->set_relative(whole);
+		ev->set_relative_screen_position(whole);
+		ev->set_velocity(whole / dt);
+		ev->set_screen_velocity(whole / dt);
+		ev->set_button_mask(mouse_mask);
+		p_input->parse_input_event(ev);
 	}
 }

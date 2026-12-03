@@ -36,6 +36,7 @@
 #include "core/math/math_defs.h"
 #include "core/math/math_funcs.h"
 #include "core/math/transform_interpolator.h"
+#include "core/os/os.h"
 #include "core/templates/fixed_vector.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"
@@ -299,7 +300,41 @@ RendererCanvasRender::PolygonID RendererCanvasRenderRD::request_polygon(const Ve
 	RD::VertexFormatID vertex_id = RD::get_singleton()->vertex_format_create(descriptions);
 	ERR_FAIL_COND_V(vertex_id == RD::INVALID_ID, 0);
 
+	const uint32_t index_count = p_indices.size() ? (uint32_t)p_count : 0;
+
+	// Reuse a pooled polygon of the same shape: upload in place instead of
+	// creating new buffers and arrays (see PolygonBuffers / the pool in the header).
+	if (_polygon_pool_enabled()) {
+		LocalVector<PooledPolygon> *list = polygon_buffers.pool.getptr(_polygon_pool_key(vertex_id, vertex_count, polygon_buffer.size(), index_count));
+		if (list) {
+			for (int64_t i = (int64_t)list->size() - 1; i >= 0; i--) {
+				const PolygonBuffers &cand = (*list)[i].pb;
+				if (cand.vertex_format_id != vertex_id || cand.vertex_count != vertex_count || cand.vertex_bytes != (uint32_t)polygon_buffer.size() || cand.index_count != index_count) {
+					continue; // (Key hash collision.)
+				}
+				PolygonBuffers pb = cand;
+				list->remove_at_unordered(i);
+				polygon_buffers.pool_count--;
+				RD::get_singleton()->buffer_update(pb.vertex_buffer, 0, polygon_buffer.size(), polygon_buffer.ptr());
+				if (index_count) {
+					// Same layout as a fresh index buffer: p_indices, zero-padded to p_count.
+					LocalVector<int32_t> idx;
+					idx.resize(index_count);
+					memset(idx.ptr(), 0, sizeof(int32_t) * index_count);
+					memcpy(idx.ptr(), p_indices.ptr(), sizeof(int32_t) * MIN((uint32_t)p_indices.size(), index_count));
+					RD::get_singleton()->buffer_update(pb.index_buffer, 0, sizeof(int32_t) * index_count, idx.ptr());
+				}
+				PolygonID id = polygon_buffers.last_id++;
+				polygon_buffers.polygons[id] = pb;
+				return id;
+			}
+		}
+	}
+
 	PolygonBuffers pb;
+	pb.vertex_count = vertex_count;
+	pb.vertex_bytes = polygon_buffer.size();
+	pb.index_count = index_count;
 	pb.vertex_buffer = RD::get_singleton()->vertex_buffer_create(polygon_buffer.size(), polygon_buffer);
 	for (int i = 0; i < descriptions.size(); i++) {
 		if (buffers[i] == RID()) { //if put in vertex, use as vertex
@@ -338,17 +373,76 @@ void RendererCanvasRenderRD::free_polygon(PolygonID p_polygon) {
 
 	PolygonBuffers &pb = *pb_ptr;
 
-	if (pb.indices.is_valid()) {
-		RD::get_singleton()->free_rid(pb.indices);
-	}
-	if (pb.index_buffer.is_valid()) {
-		RD::get_singleton()->free_rid(pb.index_buffer);
+	// Park the buffers for reuse (see the pool in the header); the cap keeps a
+	// burst of one-off shapes from holding memory.
+	static constexpr uint32_t POLYGON_POOL_MAX = 8192;
+	if (_polygon_pool_enabled() && pb.vertex_bytes > 0 && polygon_buffers.pool_count < POLYGON_POOL_MAX) {
+		PooledPolygon pp;
+		pp.pb = pb;
+		pp.released_frame = Engine::get_singleton()->get_frames_drawn();
+		polygon_buffers.pool[_polygon_pool_key(pb.vertex_format_id, pb.vertex_count, pb.vertex_bytes, pb.index_count)].push_back(pp);
+		polygon_buffers.pool_count++;
+		polygon_buffers.polygons.erase(p_polygon);
+		_polygon_pool_purge(false);
+		return;
 	}
 
-	RD::get_singleton()->free_rid(pb.vertex_array);
-	RD::get_singleton()->free_rid(pb.vertex_buffer);
-
+	_polygon_free_buffers(pb);
 	polygon_buffers.polygons.erase(p_polygon);
+}
+
+uint64_t RendererCanvasRenderRD::_polygon_pool_key(RD::VertexFormatID p_format, uint32_t p_vertex_count, uint32_t p_vertex_bytes, uint32_t p_index_count) {
+	// (Collisions are rejected field by field in request_polygon.)
+	uint32_t h = hash_murmur3_one_64((uint64_t)p_format);
+	h = hash_murmur3_one_64(((uint64_t)p_vertex_bytes << 32) | p_index_count, h);
+	return ((uint64_t)hash_fmix32(h) << 32) | p_vertex_count;
+}
+
+bool RendererCanvasRenderRD::_polygon_pool_enabled() {
+	if (polygon_buffers.enabled < 0) {
+		const String e = OS::get_singleton()->get_environment("GODOT_POLYGON_POOL");
+		polygon_buffers.enabled = (e == "0") ? 0 : 1;
+	}
+	return polygon_buffers.enabled != 0;
+}
+
+void RendererCanvasRenderRD::_polygon_free_buffers(PolygonBuffers &p_pb) {
+	if (p_pb.indices.is_valid()) {
+		RD::get_singleton()->free_rid(p_pb.indices);
+	}
+	if (p_pb.index_buffer.is_valid()) {
+		RD::get_singleton()->free_rid(p_pb.index_buffer);
+	}
+	RD::get_singleton()->free_rid(p_pb.vertex_array);
+	RD::get_singleton()->free_rid(p_pb.vertex_buffer);
+}
+
+// Frees pooled polygons idle for more than a few frames (at most one scan per
+// frame), or all of them (p_all, at shutdown).
+void RendererCanvasRenderRD::_polygon_pool_purge(bool p_all) {
+	const uint64_t now = Engine::get_singleton()->get_frames_drawn();
+	if (!p_all && now == polygon_buffers.last_purge_frame) {
+		return;
+	}
+	polygon_buffers.last_purge_frame = now;
+	static constexpr uint64_t POLYGON_POOL_IDLE_FRAMES = 3;
+	LocalVector<uint64_t> empty_keys;
+	for (KeyValue<uint64_t, LocalVector<PooledPolygon>> &kv : polygon_buffers.pool) {
+		LocalVector<PooledPolygon> &list = kv.value;
+		for (int64_t i = (int64_t)list.size() - 1; i >= 0; i--) {
+			if (p_all || list[i].released_frame + POLYGON_POOL_IDLE_FRAMES < now) {
+				_polygon_free_buffers(list[i].pb);
+				list.remove_at_unordered(i);
+				polygon_buffers.pool_count--;
+			}
+		}
+		if (list.is_empty()) {
+			empty_keys.push_back(kv.key);
+		}
+	}
+	for (uint64_t k : empty_keys) {
+		polygon_buffers.pool.erase(k);
+	}
 }
 
 ////////////////////
@@ -3354,6 +3448,7 @@ void RendererCanvasRenderRD::_prepare_batch_texture_info(RID p_texture, TextureS
 }
 
 RendererCanvasRenderRD::~RendererCanvasRenderRD() {
+	_polygon_pool_purge(true); // Pooled polygon buffers (see free_polygon).
 	RendererRD::MaterialStorage *material_storage = RendererRD::MaterialStorage::get_singleton();
 	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
 

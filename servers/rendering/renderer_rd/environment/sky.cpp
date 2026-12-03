@@ -30,6 +30,8 @@
 
 #include "sky.h"
 
+#include <stdlib.h>
+
 #include "core/config/project_settings.h"
 #include "core/math/math_defs.h"
 #include "servers/rendering/renderer_rd/effects/copy_effects.h"
@@ -1271,6 +1273,92 @@ void SkyRD::update_radiance_buffers(Ref<RenderSceneBuffersRD> p_render_buffers, 
 
 	int max_processing_layer = sky_use_octmap_array ? sky->reflection.layers.size() : sky->reflection.layers[0].mipmaps.size();
 
+#ifdef __SWITCH__
+	// [Switch] Realtime skies (sky shader uses TIME/POSITION) re-render their radiance
+	// every frame. A heavy procedural sky (Test game: volumetric clouds, 54-96 ray steps
+	// x 7 light samples per pixel) spent ~90 ms/frame on it even at a 64 radiance size.
+	// Spread each update over several frames instead: the quarter-res pass, then the
+	// half-res pass in 2 strips, then the full octmap in 6 strips (scissored), and the
+	// filter after the last strip - ~1/9 of the cost per frame; reflections lag the sky
+	// by ~9 frames. The first update of a radiance texture stays a single-frame one
+	// (below) so it never shows empty reflections. SWITCH_SKY_AMORTIZE=0 disables.
+	static int amortize = -1;
+	if (amortize < 0) {
+		const char *e = getenv("SWITCH_SKY_AMORTIZE");
+		amortize = (e && *e == '0') ? 0 : 1;
+	}
+	if (amortize && sky_mode == RSE::SKY_MODE_REALTIME) {
+		if (sky->amort_radiance != sky->radiance) {
+			sky->amort_radiance = sky->radiance;
+			sky->amort_step = -1;
+			sky->amort_primed = false;
+		}
+		if (sky->amort_primed) {
+			if (sky->amort_step < 0) {
+				if (!sky->reflection.dirty) {
+					return;
+				}
+				sky->amort_step = 0;
+				sky->reflection.dirty = false; // Picked up by this update; TIME re-marks it.
+			}
+
+			struct Job {
+				int pass; // 0 quarter, 1 half, 2 full octmap.
+				int strip, strips;
+			};
+			LocalVector<Job> jobs;
+			if (shader_data->uses_quarter_res && roughness_layers >= 3) {
+				jobs.push_back({ 0, 0, 1 });
+			}
+			if (shader_data->uses_half_res && roughness_layers >= 2) {
+				for (int k = 0; k < 2; k++) {
+					jobs.push_back({ 1, k, 2 });
+				}
+			}
+			for (int k = 0; k < 6; k++) {
+				jobs.push_back({ 2, k, 6 });
+			}
+			const Job job = jobs[MIN((uint32_t)sky->amort_step, jobs.size() - 1)];
+
+			Projection cm;
+			cm.set_perspective(90, 1, 0.01, 10.0);
+			Projection correction;
+			correction.set_depth_correction(false);
+			cm = correction * cm;
+
+			static const int mip_of_pass[3] = { 2, 1, 0 };
+			static const int version_of_pass[3] = { SKY_VERSION_OCTMAP_QUARTER_RES, SKY_VERSION_OCTMAP_HALF_RES, SKY_VERSION_OCTMAP };
+			static const int texset_of_pass[3] = { SKY_TEXTURE_SET_OCTMAP_QUARTER_RES, SKY_TEXTURE_SET_OCTMAP_HALF_RES, SKY_TEXTURE_SET_OCTMAP };
+			const ReflectionData::Layer::Mipmap &mm = sky->reflection.layers[0].mipmaps[mip_of_pass[job.pass]];
+			const int y0 = mm.size.height * job.strip / job.strips;
+			const int y1 = mm.size.height * (job.strip + 1) / job.strips;
+
+			RD::get_singleton()->draw_command_begin_label("Render Sky Radiance (amortized)");
+			RID texture_uniform_set = sky->get_textures((SkyTextureSetVersion)texset_of_pass[job.pass], sky_shader.default_shader_rd, p_render_buffers);
+			RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(mm.framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 1.0f, 0, Rect2(), RDD::BreadcrumbMarker::SKY_PASS);
+			RD::get_singleton()->draw_list_enable_scissor(draw_list, Rect2(0, y0, mm.size.width, y1 - y0));
+			_render_sky(draw_list, p_time, mm.framebuffer, &shader_data->pipelines[version_of_pass[job.pass]], material->uniform_set, texture_uniform_set, cm, Basis(), p_global_pos, p_luminance_multiplier, p_brightness_multiplier, sky->uv_border_size);
+			RD::get_singleton()->draw_list_end();
+			RD::get_singleton()->draw_command_end_label();
+
+			if ((uint32_t)sky->amort_step + 1 >= jobs.size()) {
+				sky->reflection.create_reflection_fast_filter(sky_use_octmap_array);
+				if (sky_use_octmap_array) {
+					sky->reflection.update_reflection_mipmaps(0, sky->reflection.layers.size());
+				}
+				sky->baked_exposure = p_luminance_multiplier;
+				sky->amort_step = -1;
+			} else {
+				sky->amort_step++;
+			}
+			return;
+		}
+		if (sky->reflection.dirty) {
+			sky->amort_primed = true; // The single-frame update below primes it.
+		}
+	}
+#endif
+
 	// Update radiance octmap
 	if (sky->reflection.dirty && (sky->processing_layer >= max_processing_layer || update_single_frame)) {
 		Projection cm;
@@ -1425,12 +1513,30 @@ void SkyRD::update_res_buffers(Ref<RenderSceneBuffersRD> p_render_buffers, RID p
 
 	sky_transform = sky_transform * sky_scene_state.cam_transform.basis;
 
+	// [Switch] Procedural skies that use the half/quarter-res buffers (volumetric
+	// clouds) cost tens of ms in these passes (Knead For Speed: 59 + 20 ms at its
+	// 1248x702 3D resolution). The buffers are sampled by UV and hold soft content,
+	// so render them at a further 1/SWITCH_SKY_RES_DIVISOR (default 2: 1/4 and 1/8
+	// of the screen, a quarter of the pixels). SWITCH_SKY_RES_DIVISOR=1 restores.
+	int res_divisor = 1;
+#ifdef __SWITCH__
+	{
+		static int div = -1;
+		if (div < 0) {
+			const char *e = getenv("SWITCH_SKY_RES_DIVISOR");
+			const int v = e ? atoi(e) : 0;
+			div = (v >= 1 && v <= 4) ? v : 2;
+		}
+		res_divisor = div;
+	}
+#endif
+
 	if (shader_data->uses_quarter_res) {
 		PipelineCacheRD *pipeline = &shader_data->pipelines[sky_scene_state.view_count > 1 ? SKY_VERSION_QUARTER_RES_MULTIVIEW : SKY_VERSION_QUARTER_RES];
 
 		// Grab texture and framebuffer from cache, create if needed...
 		uint32_t usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT;
-		Size2i quarter_size = sky->screen_size / 4;
+		Size2i quarter_size = (sky->screen_size / (4 * res_divisor)).maxi(1);
 		RID texture = p_render_buffers->create_texture(RB_SCOPE_SKY, RB_QUARTER_TEXTURE, texture_format, usage_bits, RD::TEXTURE_SAMPLES_1, quarter_size);
 		RID framebuffer = FramebufferCacheRD::get_singleton()->get_cache_multiview(sky_scene_state.view_count, texture);
 
@@ -1446,7 +1552,7 @@ void SkyRD::update_res_buffers(Ref<RenderSceneBuffersRD> p_render_buffers, RID p
 
 		// Grab texture and framebuffer from cache, create if needed...
 		uint32_t usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT;
-		Size2i half_size = sky->screen_size / 2;
+		Size2i half_size = (sky->screen_size / (2 * res_divisor)).maxi(1);
 		RID texture = p_render_buffers->create_texture(RB_SCOPE_SKY, RB_HALF_TEXTURE, texture_format, usage_bits, RD::TEXTURE_SAMPLES_1, half_size);
 		RID framebuffer = FramebufferCacheRD::get_singleton()->get_cache_multiview(sky_scene_state.view_count, texture);
 
@@ -1542,10 +1648,30 @@ void SkyRD::update_dirty_skys() {
 		// As this is basically a duplicate of the logic in reflection probes we could move this logic
 		// into RenderSceneBuffersRD and use that from both places.
 		if (sky->radiance.is_null()) {
-			int mipmaps = Image::get_image_required_mipmaps(sky->radiance_size, sky->radiance_size, Image::FORMAT_RGBAH) + 1;
+			bool use_realtime = sky->mode == RSE::SKY_MODE_REALTIME || sky->internal_mode == RSE::SKY_MODE_REALTIME;
+			// Size of the radiance octmap faces actually allocated and rendered.
+			int radiance_size = sky->radiance_size;
+#ifdef __SWITCH__
+			// [Switch] A realtime sky (a sky shader using TIME or POSITION) is re-rendered
+			// into its radiance maps every frame at REAL_TIME_SIZE (256 -> a 640x640
+			// octmap plus half/quarter passes): ~400 ms/frame on the Switch GPU for a
+			// heavy procedural sky (Test game, 2.3 fps). Use 64 instead (160x160 octmap,
+			// 1/16 of the pixels); the radiance only feeds blurry reflections and
+			// ambient light. SWITCH_SKY_REALTIME_SIZE=<64..256> overrides (32 crashed:
+			// the realtime filter's fixed mip chain then gets an empty framebuffer).
+			if (use_realtime) {
+				static int rt_size = -1;
+				if (rt_size < 0) {
+					const char *e = getenv("SWITCH_SKY_REALTIME_SIZE");
+					const int v = e ? atoi(e) : 0;
+					rt_size = (v >= 64 && v <= Sky::REAL_TIME_SIZE) ? v : 64;
+				}
+				radiance_size = MIN(radiance_size, rt_size);
+			}
+#endif
+			int mipmaps = Image::get_image_required_mipmaps(radiance_size, radiance_size, Image::FORMAT_RGBAH) + 1;
 
 			int layers = roughness_layers;
-			bool use_realtime = sky->mode == RSE::SKY_MODE_REALTIME || sky->internal_mode == RSE::SKY_MODE_REALTIME;
 			if (use_realtime) {
 				layers = Sky::REAL_TIME_ROUGHNESS_LAYERS;
 			}
@@ -1554,7 +1680,7 @@ void SkyRD::update_dirty_skys() {
 				mipmaps -= 2; //  reduce the number of mipmaps to keep the border size reasonable.
 				// Double size to approximate texel density of cubemaps + add border for proper filtering/mipmapping.
 				uint32_t padding_pixels = (1 << (mipmaps - 1));
-				uint32_t w = sky->radiance_size * 2 + padding_pixels * 2;
+				uint32_t w = radiance_size * 2 + padding_pixels * 2;
 				uint32_t h = w;
 				sky->uv_border_size = float(padding_pixels) / float(w);
 
@@ -1577,7 +1703,7 @@ void SkyRD::update_dirty_skys() {
 			} else {
 				// Double size to approximate texel density of cubemaps + add border for proper filtering/mipmapping.
 				uint32_t padding_pixels = (1 << (MIN(mipmaps, layers) - 1));
-				uint32_t w = sky->radiance_size * 2 + padding_pixels * 2;
+				uint32_t w = radiance_size * 2 + padding_pixels * 2;
 				uint32_t h = w;
 				sky->uv_border_size = float(padding_pixels) / float(w);
 

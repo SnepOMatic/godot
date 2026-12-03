@@ -188,6 +188,10 @@ private:
 		UniformSetInfo *cmp_sets[MAX_BOUND_SETS] = {};
 		bool gfx_tex_dirty = true;
 		bool cmp_tex_dirty = true;
+		// The uniform-set half of _draw_resources_ok passed for the bound shader +
+		// sets; cleared wherever *_tex_dirty is set (shader or set (re)bound).
+		bool gfx_sets_checked = false;
+		bool cmp_sets_checked = false;
 		// Draw-time checks (see _draw_resources_ok): vertex buffer slots bound in
 		// this recording, the slots the bound pipeline reads, and the index buffer.
 		uint32_t vtx_bound_mask = 0;
@@ -197,7 +201,7 @@ private:
 	// Every buffer the bound shader reads must be bound, or the GPU reads address 0
 	// and the whole queue faults ("GPU page fault ... Address: 0x0"). Checked at
 	// each draw/dispatch; a draw with a missing buffer is skipped and reported once.
-	bool _draw_resources_ok(CommandBufferInfo *p_cbi, const ShaderInfo *p_shader, UniformSetInfo *const *p_sets, bool p_indexed, bool p_compute);
+	bool _draw_resources_ok(CommandBufferInfo *p_cbi, const ShaderInfo *p_shader, UniformSetInfo *const *p_sets, bool p_indexed, bool p_compute, bool &r_sets_checked);
 
 	struct FenceInfo {
 		DkFence fence = {};
@@ -434,7 +438,7 @@ private:
 	LocalVector<dk::MemBlock> spec_arenas;
 	uint32_t spec_arena_offset = 0;
 	DkGpuAddr _alloc_spec_block(VectorView<PipelineSpecializationConstant> p_consts);
-	static constexpr uint64_t PUSH_CONSTANT_RING_SIZE = 1u << 20; // 1 MiB per frame ring.
+	static constexpr uint64_t PUSH_CONSTANT_RING_SIZE = 4u << 20; // 4 MiB per frame ring (1 MiB overflowed at ~3100 draws, Disc Golf City).
 	dk::MemBlock push_constant_mem;
 	uint8_t *push_constant_cpu = nullptr;
 	uint64_t push_constant_offset = 0; // Absolute offset into the ring (within the current region).
@@ -503,12 +507,15 @@ private:
 	static constexpr uint32_t PROF_MAX_PASSES = 256;
 	dk::MemBlock prof_ts_mem;
 	bool prof_capture_next = false; // Set at a report; the next recorded frame is timed.
-	bool prof_capturing = false; // The frame being recorded writes timestamps.
+	bool prof_capturing = false; // The frame being recorded writes pass timestamps (DEKO3D_PROFILE>=2).
+	bool prof_capture_draws = false; // ...and per-draw timestamps (DEKO3D_PROFILE>=3).
 	struct ProfPass {
 		int w = 0, h = 0, colors = 0, fmt0 = -1;
 		bool depth = false, swapchain = false;
 		uint32_t draws_start = 0, draws = 0;
+		String label; // Innermost Godot debug label open at the pass start, if any.
 	};
+	LocalVector<String> prof_label_stack; // command_begin_label / command_end_label.
 	LocalVector<ProfPass> prof_pass_list;
 	// Per-draw timing in the capture frame (each draw fenced by full barriers).
 	static constexpr uint32_t PROF_MAX_DRAWS = 1024;

@@ -1290,6 +1290,15 @@ void Window::_update_window_size() {
 			DisplayServer::get_singleton()->window_set_max_size(max_size_used, window_id);
 			DisplayServer::get_singleton()->window_set_min_size(size_limit, window_id);
 			DisplayServer::get_singleton()->window_set_size(size, window_id);
+#ifdef __SWITCH__
+			// [Switch] The screen is fixed (1280x720); window_set_size is a no-op there.
+			// Keep the root window at the real screen size: a game that resized its
+			// window (One example game was 1664x936) rendered a larger-than-screen frame,
+			// shown cropped/misplaced on the 720p output at 1.7x the pixel cost.
+			if (window_id == DisplayServerEnums::MAIN_WINDOW_ID) {
+				size = DisplayServer::get_singleton()->window_get_size(window_id);
+			}
+#endif
 		} else if (Engine::get_singleton()->is_embedded_in_editor()) {
 			size = DisplayServer::get_singleton()->window_get_size(window_id); // Reset size.
 		}
@@ -1414,6 +1423,21 @@ void Window::_update_viewport_size() {
 			case CONTENT_SCALE_MODE_VIEWPORT: {
 				final_size = (viewport_size / content_scale_factor).floor();
 				attach_to_screen_rect = Rect2(margin, screen_size);
+
+#ifdef __SWITCH__
+				// [Switch] The screen is 1280x720 at most. "viewport" stretch renders the
+				// whole frame at the project's base size and scales it down: a 1080p
+				// project rendered 2.25x the pixels it can show. When the base size is
+				// larger than the on-screen area, render at screen size instead, the
+				// way "canvas_items" does (same layout coordinates, scaled canvas).
+				// Low-res / pixel-art projects (base <= screen) keep "viewport".
+				if (window_id == DisplayServerEnums::MAIN_WINDOW_ID && (int64_t)final_size.x * final_size.y > (int64_t)screen_size.x * screen_size.y) {
+					final_size = screen_size;
+					final_size_override = viewport_size / content_scale_factor;
+					window_transform.translate_local(margin);
+					break;
+				}
+#endif
 
 				window_transform.translate_local(margin);
 				if (final_size.x != 0 && final_size.y != 0) {

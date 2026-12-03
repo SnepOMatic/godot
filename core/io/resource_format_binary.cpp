@@ -808,6 +808,37 @@ Error ResourceLoaderBinary::load() {
 				}
 			}
 
+			// Switch compat: Godot 4.0-4.3 wrote CONNECT_INHERITED as 16 (e.g. flags=18 in
+			// .tscn files); since 4.4, 16 is CONNECT_APPEND_SOURCE_OBJECT, which made every
+			// such signal call its handler with the emitter as an extra argument ("Method
+			// expected 0 argument(s), but called with 1"). Clear the old bit on load.
+			if (ver_major_saved == 4 && ver_minor_saved < 4 && value.get_type() == Variant::DICTIONARY && String(name) == "_bundled") {
+				Dictionary d = value;
+				if (d.has("conns") && d.has("conn_count")) {
+					PackedInt32Array c = d["conns"];
+					const int count = d["conn_count"];
+					const int sver = d.has("version") ? int(d["version"]) : 1;
+					int idx = 0, changed = 0;
+					for (int i = 0; i < count && idx + 6 <= c.size(); i++) {
+						const int flags = c[idx + 4];
+						if (flags & 16) {
+							c.set(idx + 4, flags & ~16);
+							changed++;
+						}
+						idx += 6 + c[idx + 5] + (sver >= 3 ? 1 : 0);
+					}
+					if (changed) {
+						d["conns"] = c;
+						value = d;
+						static bool reported = false;
+						if (!reported) {
+							reported = true;
+							print_line(vformat("Switch compat: scenes saved by Godot %d.%d: cleared the old CONNECT_INHERITED bit (16) on their signal connections (first: %s, %d connection(s)).", ver_major_saved, ver_minor_saved, local_path, changed));
+						}
+					}
+				}
+			}
+
 			if (set_valid) {
 				res->set(name, value);
 			}
@@ -951,6 +982,8 @@ void ResourceLoaderBinary::open(Ref<FileAccess> p_f, bool p_no_resources, bool p
 	uint32_t ver_major = f->get_32();
 	uint32_t ver_minor = f->get_32();
 	ver_format = f->get_32();
+	ver_major_saved = ver_major;
+	ver_minor_saved = ver_minor;
 
 	print_bl("big endian: " + itos(big_endian));
 	print_bl("endian swap: " + itos(big_endian));

@@ -30,6 +30,7 @@
 
 #pragma once
 
+#include "core/templates/local_vector.h"
 #include "core/templates/lru.h"
 #include "servers/rendering/multi_uma_buffer.h"
 #include "servers/rendering/renderer_canvas_render.h"
@@ -235,12 +236,38 @@ class RendererCanvasRenderRD : public RendererCanvasRender {
 		RID index_buffer;
 		RID indices;
 		uint32_t primitive_count = 0;
+		// Shape of the buffers, for reuse through the pool below.
+		uint32_t vertex_count = 0;
+		uint32_t vertex_bytes = 0;
+		uint32_t index_count = 0; // 0: no index buffer.
+	};
+
+	// Polygon buffer pool: a game redrawing with draw_polygon() every frame used
+	// to create and free a vertex buffer + vertex array (+ index buffer/array) per
+	// polygon per frame; RenderingDevice's bookkeeping for that (RIDs, dependency
+	// tracking, allocations) was ~25% of the frame in a procedural 2D game
+	// (Broadside, Switch). Freed polygons park their buffers here; a request with
+	// the same shape reuses them with an in-place upload (buffer_update, ordered
+	// after earlier frames' draws by the render graph). Entries idle for a few
+	// frames are freed. GODOT_POLYGON_POOL=0 disables it.
+	struct PooledPolygon {
+		PolygonBuffers pb;
+		uint64_t released_frame = 0;
 	};
 
 	struct {
 		HashMap<PolygonID, PolygonBuffers> polygons;
 		PolygonID last_id;
+		HashMap<uint64_t, LocalVector<PooledPolygon>> pool;
+		uint32_t pool_count = 0;
+		uint64_t last_purge_frame = 0;
+		int enabled = -1; // -1: not read yet.
 	} polygon_buffers;
+
+	static uint64_t _polygon_pool_key(RD::VertexFormatID p_format, uint32_t p_vertex_count, uint32_t p_vertex_bytes, uint32_t p_index_count);
+	bool _polygon_pool_enabled();
+	void _polygon_free_buffers(PolygonBuffers &p_pb);
+	void _polygon_pool_purge(bool p_all);
 
 	/********************/
 	/**** PRIMITIVES ****/

@@ -272,12 +272,17 @@ int main(int argc, char *argv[]) {
 		} else if (strncmp(argv[i], "--switch-physics=", 17) == 0) {
 			// The picker's "Physics rate": physics ticks per second, and at most 3
 			// physics steps per rendered frame. At 60 Hz a slow game runs up to 8
-			// steps a frame (Godot's default), which makes it slower still (Disc
-			// Golf City: Jolt took half the frame; 30 Hz + 3 steps: 8 -> 12 fps).
+			// steps a frame (Godot's default), which makes it slower still (In one game,
+			// Jolt took half the frame; 30 Hz + 3 steps: 8 -> 12 fps).
 			const int hz = atoi(argv[i] + 17);
 			if (hz >= 10 && hz <= 240) {
 				project_overrides += vformat("physics/common/physics_ticks_per_second=%d\n", hz);
 				project_overrides += "physics/common/max_physics_steps_per_frame=3\n";
+				if (hz < 60) {
+					// Fewer ticks: fast bodies can tunnel through thin colliders;
+					// continuous collision on all moving Jolt bodies (modules/jolt_physics/objects/jolt_body_3d.cpp).
+					setenv("SWITCH_FORCE_CCD", "1", 1);
+				}
 			}
 		} else if (strncmp(argv[i], "--switch-setting=", 17) == 0 && strchr(argv[i] + 17, '=')) {
 			// Project-setting override (the picker's quality rows): applied by
@@ -513,7 +518,43 @@ static int g_compile_boosts = 0;
 static uint32_t g_compile_saved_hz = 0;
 static pthread_mutex_t g_compile_boost_mutex = PTHREAD_MUTEX_INITIALIZER;
 
+// Compiles in flight and when the last one ended (armGetSystemTick), for
+// switch_clocks_poll's auto-sleep block. Any thread; read on the main thread.
+static volatile int g_compiles_active = 0;
+static volatile uint64_t g_compile_last_end_tick = 0;
+
+// Main thread, every frame (DisplayServerSwitch::process_events), acting every 2 s:
+// - boost clocks: the OS resets clocks on sleep/resume (and dock changes), so
+//   re-apply them when the CPU clock is found below the boost rate.
+// - auto-sleep: a first launch can compile shaders for 15+ minutes without any
+//   input; the console then fell asleep mid-compile. Block auto-sleep while
+//   compiling and for 60 s after the last compile.
+void switch_clocks_poll(bool p_docked) {
+	static uint64_t last_check = 0;
+	const uint64_t now = armGetSystemTick();
+	if (now - last_check < armNsToTicks(2000000000ULL)) {
+		return;
+	}
+	last_check = now;
+
+	if (g_clkrst_ok && g_boost && g_cpu_ok) {
+		u32 hz = 0;
+		if (R_SUCCEEDED(clkrstGetClockRate(&g_cpu_session, &hz)) && hz < 1785000000) {
+			printf("Boost clocks were reset (CPU %u MHz), re-applying.\n", hz / 1000000);
+			switch_clocks_apply(p_docked);
+		}
+	}
+
+	static bool sleep_blocked = false;
+	const bool want_block = g_compiles_active > 0 ||
+			(g_compile_last_end_tick && now - g_compile_last_end_tick < armNsToTicks(60000000000ULL));
+	if (want_block != sleep_blocked && R_SUCCEEDED(appletSetAutoSleepDisabled(want_block))) {
+		sleep_blocked = want_block;
+	}
+}
+
 extern "C" void switch_clocks_compile_begin(void) {
+	__atomic_add_fetch(&g_compiles_active, 1, __ATOMIC_SEQ_CST);
 	if (!g_clkrst_ok || !g_cpu_ok || g_boost) {
 		return;
 	}
@@ -529,6 +570,8 @@ extern "C" void switch_clocks_compile_begin(void) {
 }
 
 extern "C" void switch_clocks_compile_end(void) {
+	g_compile_last_end_tick = armGetSystemTick();
+	__atomic_sub_fetch(&g_compiles_active, 1, __ATOMIC_SEQ_CST);
 	if (!g_clkrst_ok || !g_cpu_ok || g_boost) {
 		return;
 	}

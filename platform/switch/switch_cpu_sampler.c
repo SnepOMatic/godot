@@ -145,6 +145,17 @@ static void _sampler_main(void *p_arg) {
 }
 
 // Called on the main thread at startup (godot_switch.cpp).
+// Stops the sampler before the process unmaps its code: an early exit (e.g. a
+// missing --main-pack) left the thread running and it crashed (instruction abort).
+static void _sampler_stop(void) {
+	if (!atomic_load(&sampler_run)) {
+		return;
+	}
+	atomic_store(&sampler_run, false);
+	threadWaitForExit(&sampler_thread);
+	threadClose(&sampler_thread);
+}
+
 void switch_cpu_sampler_start(void) {
 	const char *e = getenv("SWITCH_CPU_SAMPLE");
 	if (!e || !*e || *e == '0') {
@@ -157,5 +168,8 @@ void switch_cpu_sampler_start(void) {
 	// High priority so samples land while the main thread runs; any core.
 	if (R_SUCCEEDED(threadCreate(&sampler_thread, _sampler_main, NULL, NULL, 0x8000, 0x20, -2))) {
 		threadStart(&sampler_thread);
+		atexit(_sampler_stop);
+	} else {
+		atomic_store(&sampler_run, false);
 	}
 }

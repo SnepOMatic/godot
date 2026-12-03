@@ -185,7 +185,14 @@ void RenderingContextDriverDeko3d::surface_destroy(SurfaceID p_surface) {
 }
 
 bool RenderingContextDriverDeko3d::is_debug_utils_enabled() const {
-	return false;
+	// Debug labels name the passes in the DEKO3D_PROFILE>=2 GPU pass timing;
+	// otherwise off (Godot skips recording them).
+	static int enabled = -1;
+	if (enabled < 0) {
+		const char *e = getenv("DEKO3D_PROFILE");
+		enabled = (e && atoi(e) >= 2) ? 1 : 0;
+	}
+	return enabled != 0;
 }
 
 #endif // DEKO3D_ENABLED

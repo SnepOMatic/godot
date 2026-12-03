@@ -818,6 +818,15 @@ String ShaderRD::_get_cache_file_path(Version *p_version, int p_group, const Str
 }
 
 bool ShaderRD::_load_from_cache(Version *p_version, int p_group) {
+	// Diagnosis: DEKO3D_CACHE_SKIP=<ShaderRD name>[,<name>...] recompiles those
+	// shaders (e.g. so DEKO3D_BAKE_DUMP writes their GLSL) without invalidating the
+	// whole cache. The fresh compile is saved over the cached one as usual.
+	{
+		const String skip = OS::get_singleton()->get_environment("DEKO3D_CACHE_SKIP");
+		if (!skip.is_empty() && skip.split(",").has(name)) {
+			return false;
+		}
+	}
 	String api_safe_name = String(RD::get_singleton()->get_device_api_name()).validate_filename().to_lower();
 	Ref<FileAccess> f;
 	if (shader_cache_user_dir_valid) {

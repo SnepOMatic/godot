@@ -42,6 +42,8 @@ class ResourceLoaderBinary {
 	String type;
 	Ref<Resource> resource;
 	uint32_t ver_format = 0;
+	uint32_t ver_major_saved = 0; // engine version that saved the file (compat fixes)
+	uint32_t ver_minor_saved = 0;
 
 	Ref<FileAccess> f;
 
