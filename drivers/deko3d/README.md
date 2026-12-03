@@ -1,114 +1,100 @@
-# deko3d rendering driver (scaffold)
+# deko3d rendering driver
 
-Experimental, work-in-progress `RenderingDeviceDriver` backend for the Nintendo
-Switch (Horizon / libnx), built on devkitPro's low-level **deko3d** GPU API. This
-is **Option B** from `PORTING_GODOT4_SWITCH.md`: the native, Tegra-first
-alternative to the shipping GL Compatibility renderer that runs over
-switch-mesa/nouveau.
+A `RenderingDeviceDriver` backend for the Nintendo Switch (Horizon / libnx), built
+on devkitPro's low-level **deko3d** GPU API. It is the port's default renderer:
+Godot's **Mobile** renderer runs on it for 2D and 3D, natively on the Tegra X1
+(GM20B), instead of going through OpenGL on switch-mesa/nouveau. The GL
+Compatibility renderer remains available as a fallback
+(`--rendering-driver opengl3 --rendering-method gl_compatibility`).
 
-## Status: RD bring-up plumbing in place — does not render yet
+## Status
 
-`deko3d=yes` now defines `RD_ENABLED` and `DisplayServerSwitch` performs the full
-RenderingDevice bring-up when the `deko3d` driver is selected: create the
-context, create the main-window surface, instantiate `RenderingDevice`, call
-`screen_create`, and `RendererCompositorRD::make_current()`.
+Working, still in development. Commercial and itch.io games, 2D and 3D, run with
+it. Implemented: device and queues, command buffers, fences and semaphores, the
+swap chain and present, buffers and memory, textures (block-linear, including
+the GPU's native ETC2/EAC and ASTC compressed formats) and samplers, render
+passes, graphics and compute pipelines, uniform sets, and the shader path below.
 
-The driver implements the plumbing `RenderingDevice::initialize()` and the frame
-loop touch: device acquisition, command queues (`dk::Queue`), command pools/
-buffers (`dk::CmdBuf` + `dk::MemBlock`), fences and semaphores (`DkFence`),
-buffer create/map (`dk::MemBlock`), and a double-buffered swap chain over the
-default `NWindow` (`dk::Swapchain`, acquire/present).
+Not implemented yet (they log `... is not implemented yet` once and do nothing):
 
-**Expected runtime behavior:** initialization proceeds through the
-queue/command/swapchain layer and then **fails at shader creation** —
-`shader_create_from_container()` returns null because the SPIR-V → GLSL → DKSH
-(`uam`) path does not exist yet. That is the current, known stopping point. All
-resource creators below the swap chain (textures, samplers, pipelines, uniform
-sets, render passes) are still stubs.
+- timestamp query pools (GPU profiling)
+- indirect draws (`command_render_draw_indirect`, `..._indexed_indirect`,
+  `..._indexed_indirect_count`) and secondary command buffers
+- `command_clear_buffer`, `command_clear_depth_stencil_texture`,
+  `command_render_clear_attachments`
+- `texture_get_data` (GPU texture readback), `buffer_get_device_address`,
+  `texture_create_from_extension`
 
-> The queue/command/swapchain code is a first cut written against the deko3d C++
-> API and has **not been validated on hardware**; expect fixups on the exact
-> `dk::SwapchainMaker` / `acquireImage` / present usage.
+Raytracing doesn't apply (no RT hardware on the Tegra X1).
 
-The remaining entry points are inert:
+## Shaders
 
-- Resource creators (`buffer_create`, `texture_create`, `shader_create_*`,
-  pipelines, …) return a null id and log once via `DEKO3D_TODO()`.
-- Command recorders (`command_render_draw`, barriers, copies, …) are silent
-  no-ops.
-- Queries (`limit_get`, `has_feature`, capabilities) return conservative
-  defaults (mostly 0 / false).
+deko3d has no SPIR-V. Godot's shaders go SPIR-V → GLSL (SPIRV-Cross) → DKSH, the
+module format deko3d loads, compiled by **uam** (fincs' deko3d shader compiler:
+Mesa's GLSL front end, TGSI and nouveau's nv50_ir), which is built into the engine
+so shaders can be compiled on the console.
 
-`RenderingContextDriverDeko3d::initialize()` really does create a `dk::Device`,
-so the object graph is genuine; there is just no swapchain, no present, and no
-GPU work.
+- **Baked caches.** A `<game>.pck.dksh` file (`--switch-dksh`, produced by the host
+  bake path in `deko3d_shader_bake.cpp`) supplies precompiled modules, so nothing
+  is compiled on the console.
+- **On-device compiling.** Otherwise each shader variant is compiled when needed
+  and cached on the SD card. Material shaders compile per variant on first use
+  (default) or all at load (`--switch-shaders=upfront`); see
+  `servers/rendering/renderer_rd/shader_rd.cpp`. A "Compiling shaders" badge
+  shows while this happens.
+- **Specialization.** uam has no specialization constants, so a baked module reads
+  them from a uniform block and keeps every feature's code: about twice the code,
+  heavy register spilling and a ~3× slower GPU frame. Each pipeline's values are
+  therefore compiled in as `#define`s; the variants are shared by pipelines with
+  equal values and cached in `sdmc:/switch/godot4/spec/` (`DEKO3D_SPECIALIZE=0`
+  turns this off).
 
-The default renderer on Switch remains the GL Compatibility backend. Selecting
-`deko3d` (see below) currently warns and falls back to `opengl3`.
-
-## Building
-
-Off by default. Enable with the platform flag:
-
-```
-scons platform=switch target=template_release deko3d=yes
-```
-
-This defines `DEKO3D_ENABLED`, compiles `drivers/deko3d/`, and links
-`libdeko3d` (release) / `libdeko3dd` (debug), which ship with libnx. Without the
-flag, none of this code is compiled and the build is unchanged.
+The first run through a game stutters while its shaders compile; later runs load
+them from the cache.
 
 ## Files
 
 | File | Role |
 |---|---|
-| `rendering_context_driver_deko3d.{h,cpp}` | Owns the single `dk::Device`; creates device drivers; manages the (one) native-window surface. |
-| `rendering_device_driver_deko3d.{h,cpp}` | The `RenderingDeviceDriver` itself — all ~130 entry points, stubbed. |
-| `rendering_shader_container_deko3d.{h,cpp}` | Minimal shader-container format so `get_shader_container_format()` has something concrete to return. |
-| `SCsub` | Adds the sources when `deko3d=yes`. |
+| `rendering_context_driver_deko3d.{h,cpp}` | Owns the single `dk::Device`; creates device drivers; manages the native-window surface. |
+| `rendering_device_driver_deko3d.{h,cpp}` | The `RenderingDeviceDriver`: resources, command recording, pipelines, swap chain, specialization. |
+| `rendering_shader_container_deko3d.{h,cpp}` | The shader-container format (DKSH modules plus reflection). |
+| `rendering_shader_container_deko3d_baker.cpp` | On-device SPIR-V → GLSL → DKSH compilation for the container. |
+| `deko3d_uam.{h,cpp}` | Thread-safe wrapper around the in-engine uam compiler (`thirdparty/uam`). |
+| `deko3d_shader_bake.{h,cpp}` | Host-only bake path (desktop bake tool / Linux editor build) for `.dksh` caches. |
+| `deko3d_status_overlay.{h,cpp}` | "Loading" screen at boot and the "Compiling shaders" badge. |
+| `uam_generate.sh` | Generates uam's bison/flex/mako sources into `thirdparty/uam/generated/`. |
+| `SCsub` | Adds the sources (and uam) when `deko3d=yes`. |
 
-## Why this is hard (the real work ahead)
+## Building
 
-deko3d is an explicit, Vulkan-like API but with two Tegra-specific traits that
-Godot's RD abstraction does not assume:
+```
+bash drivers/deko3d/uam_generate.sh     # once; needs bison, flex, python3-mako
+scons platform=switch target=template_release deko3d=yes
+```
 
-1. **No SPIR-V.** RenderingDevice hands drivers SPIR-V. deko3d consumes DKSH
-   modules produced by `uam` (devkitPro's shader compiler) from GLSL, or raw NV
-   assembly. A shader path must transpile SPIR-V → GLSL (SPIRV-Cross) and invoke
-   `uam`, or go SPIR-V → NV asm. This is the single biggest task and blocks all
-   rendering — see `rendering_shader_container_deko3d.cpp`.
-2. **Manual memory & tiling.** deko3d exposes memory blocks (`dk::MemBlock`) and
-   block-linear tiling directly; the driver owns all allocation, image layout,
-   and barrier bookkeeping that a desktop driver would hide.
+This defines `DEKO3D_ENABLED` and `RD_ENABLED`, compiles this directory and uam,
+and links `libdeko3d` (release) or, with `deko3d_debug=yes`, the validating
+`libdeko3dd`. Without `deko3d=yes` none of this is compiled. See
+[BUILD_SWITCH.md](../../BUILD_SWITCH.md) for the full build, including C#.
 
-`Capabilities::device_family` is reported as `DEVICE_UNKNOWN` on purpose: RD
-special-cases the Vulkan/D3D12/Metal enum/struct layouts, and deko3d matches
-none of them. The backend must answer `api_trait_get()` / `has_feature()` /
-`limit_get()` from the GM20B's real capabilities rather than borrow another
-family's assumptions.
+## Running
 
-## Suggested implementation order
+```
+--rendering-driver deko3d --rendering-method mobile
+```
 
-1. **Shaders.** SPIR-V → GLSL → DKSH via SPIRV-Cross + `uam`; wire
-   `shader_create_from_container` and the container format. Nothing draws until
-   this exists.
-2. **Memory + buffers.** `dk::MemBlock` pools; implement `buffer_*` and the
-   `buffer_map`/persistent-map paths.
-3. **Textures + samplers.** Block-linear images, views, copyable layout, format
-   support tables.
-4. **Command submission.** `dk::CmdBuf`/`dk::Queue`, fences, semaphores; command
-   pool/buffer lifecycle.
-5. **Swapchain + present.** `dk::Swapchain` over the default `NWindow`; then wire
-   `DisplayServerSwitch` RD bring-up (context init, `window_create`,
-   `RenderingDevice` instantiation, present loop) and drop the fallback in the
-   constructor.
-6. **Pipelines + render passes**, then **compute**. Raytracing is N/A (no RT
-   hardware on Tegra X1).
-7. **Limits/traits/queries** from real GM20B values.
+(what the engine-picker passes by default).
 
-## Caveats
+## Troubleshooting
 
-Not yet compiled against a devkitPro + deko3d toolchain in this environment; the
-scaffold is structured against the in-tree `rendering_device_driver.h` /
-`rendering_context_driver.h` interfaces. Expect minor fixups on first real build
-(e.g. exact `dk::DeviceMaker` usage).
+- `deko3d_debug=yes`: deko3d's debug library validates every call and writes
+  errors to `sdmc:/godot/deko3d_errors.txt` (slow).
+- Shaders that take uam a long time are saved to `sdmc:/godot/slow_shaders/`.
+- `--switch-env=NAME=value` sets the driver's diagnosis switches (for example the
+  `DEKO3D_UAM_*` compiler options, which also change the specialization cache key).
+- `--switch-debug-draw=<mode>` (`unshaded`, `wireframe`, `overdraw`, ...) and
+  `--switch-perf` help narrow down rendering and frame-time problems.
+- `Capabilities::device_family` is `DEVICE_UNKNOWN` on purpose: RD special-cases
+  the Vulkan/D3D12/Metal layouts and deko3d matches none of them, so limits and
+  features are answered from the GM20B's real capabilities.

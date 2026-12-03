@@ -1,0 +1,83 @@
+name: 🎮 Switch Builds
+on:
+  workflow_call:
+  workflow_dispatch:
+
+# Global Settings
+env:
+  SCONS_CACHE_LIMIT: 4096
+  # C#/.NET: exelix11/mono-nx at this release, with its prebuilt SDK
+  # (mono-nx-sdk-linux-x64.zip: dotnet_runtime/artifacts + icu) unpacked in it.
+  MONO_NX_REF: rel-3
+  MONO_NX_ROOT: /opt/mono-nx
+
+jobs:
+  switch-template:
+    name: Template (target=template_release, deko3d, mono)
+    runs-on: ubuntu-latest
+    # mono-nx's SDK is only expected to link with the toolchain it was built with;
+    # this is the image its Dockerfile pins. Bump together with MONO_NX_REF.
+    container: devkitpro/devkita64:20260219
+    timeout-minutes: 300
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Trust the workspace (container user differs from the checkout owner)
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Install host tools (SCons, uam's code generators)
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends python3 python3-pip python3-mako bison flex git curl unzip ca-certificates
+          python3 -m pip install --break-system-packages scons || python3 -m pip install scons
+
+      - name: Install devkitPro libraries
+        run: |
+          dkp-pacman -Sy --noconfirm || true
+          for p in deko3d switch-pkg-config switch-mesa switch-sdl2 switch-freetype switch-harfbuzz \
+                   switch-bzip2 switch-zlib switch-libpng switch-libjpeg-turbo switch-libwebp \
+                   switch-libtheora switch-libpcre2 switch-opusfile switch-mbedtls switch-libvpx \
+                   switch-miniupnpc switch-libzstd switch-wslay switch-curl; do
+            dkp-pacman -S --needed --noconfirm "$p" || echo "::warning::could not install $p"
+          done
+
+      - name: Fetch mono-nx and its prebuilt SDK (C#/.NET)
+        run: |
+          git clone --depth 1 --branch "$MONO_NX_REF" https://github.com/exelix11/mono-nx.git "$MONO_NX_ROOT"
+          curl -fL --retry 3 -o /tmp/mono-nx-sdk.zip \
+            "https://github.com/exelix11/mono-nx/releases/download/$MONO_NX_REF/mono-nx-sdk-linux-x64.zip"
+          unzip -q -o /tmp/mono-nx-sdk.zip -d "$MONO_NX_ROOT"
+          ls "$MONO_NX_ROOT/dotnet_runtime/artifacts/obj/mono"
+
+      - name: Generate uam sources (deko3d shader compiler)
+        run: |
+          if [ ! -f thirdparty/uam/generated/glsl/glsl_parser.cpp ]; then
+            bash drivers/deko3d/uam_generate.sh
+          fi
+
+      - name: Restore SCons cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.scons_cache/
+          key: switch-template-${{ github.ref_name }}-${{ github.sha }}
+          restore-keys: |
+            switch-template-${{ github.ref_name }}-
+            switch-template-
+
+      # Same flags as engine-picker's build_engines.sh "godot4" (LTO off on CI).
+      - name: Compilation
+        env:
+          SCONS_CACHE: ${{ github.workspace }}/.scons_cache/
+        run: |
+          scons platform=switch target=template_release deko3d=yes disable_xr=no \
+                disable_path_overrides=no module_mono_enabled=yes mono_nx_root="$MONO_NX_ROOT" \
+                lto=none verbose=yes warnings=extra werror=no -j"$(nproc)"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: switch-template-release-mono
+          path: bin/*.nro
+          retention-days: 14
